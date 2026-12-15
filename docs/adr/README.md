@@ -1,7 +1,8 @@
 # Architecture Decision Records (ADR)
 
-Danh sách các quyết định kiến trúc của dự án **rust-gon**. Chi tiết tóm tắt ban đầu nằm tại [Mục 9 — Design Doc](../design.md#9-quy%E1%BA%BFt-%C4%91%E1%BB%8Bnh-ch%C3%ADnh-adr-r%C3%BAt-g%E1%BB%8Dn).
+Index of architectural decisions for **rust-gon**. Initial summary decisions are also tracked in [Section 9 — Design Doc](../design-doc.md#9-quy%E1%BA%BFt-%C4%91%E1%BB%8Bnh-ch%C3%ADnh-adr-r%C3%BAt-g%E1%BB%8Dn).
 
-| ADR | Tiêu đề | Trạng thái |
+| ADR | Title | Status |
 | --- | --- | --- |
-| [0001](0001-initial-architecture.md) | Kiến trúc nền tảng giai đoạn đầu | Accepted |
+| [0001](0001-initial-architecture.md) | Initial Foundation Architecture | Accepted |
+| [0002](0002-redis-cache-and-observability.md) | Redis Cache-Aside Strategy and Prometheus/Grafana Observability | Accepted |

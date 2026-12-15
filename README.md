@@ -4,7 +4,7 @@ Hệ thống rút gọn URL xây dựng bằng Rust (Axum, Tokio, sqlx), Postgre
 
 ## Tài liệu
 
-- [Design Doc (Nguồn sự thật)](docs/design.md)
+- [Design Doc (Nguồn sự thật)](docs/design-doc.md)
 - [OpenAPI Contract](docs/api/openapi.yaml)
 - [Architecture Decision Records](docs/adr/README.md)
 - [Hướng dẫn AI Agent](CLAUDE.md)

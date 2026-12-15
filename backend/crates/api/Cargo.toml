@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 axum.workspace = true
 chrono.workspace = true
+metrics.workspace = true
+metrics-exporter-prometheus.workspace = true
 rust-gon-core.workspace = true
 rust-gon-infra.workspace = true
 serde.workspace = true

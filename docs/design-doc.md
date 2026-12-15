@@ -18,8 +18,8 @@ Xây dựng dịch vụ rút gọn URL để củng cố kiến thức system de
 
 **Phi chức năng (số đo được)**
 
-- Redirect p99 < 20 ms khi cache hit.
-- Cache hit ratio > 90%.
+- Redirect p99 < 20 ms khi cache hit _(measured Phase 2 k6, 20 VUs, 15s, local Docker dev: **4.01 ms**, ~12,584 req/s, 100% checks passed)_.
+- Cache hit ratio > 90% _(measured Phase 2 k6: **99.99%** — 180,833 hits + 9,569 negative hits / 4 misses, 0 Redis errors)_.
 - Sẵn sàng 99.9%; chấp nhận eventual consistency cho analytics.
 - Không va chạm short code.
 
@@ -63,9 +63,16 @@ Dùng **302** để mọi lượt click đi qua server và đếm được (đ�
 
 Giai đoạn đầu dùng sequence của PostgreSQL rồi mã hóa Base62, nên không va chạm giữa các instance. Khi cần tách khỏi một DB duy nhất, chuyển sang bộ sinh ID phân tán (Snowflake hoặc cấp dải ID qua Redis `INCRBY`). Custom alias dùng `INSERT ... ON CONFLICT DO NOTHING` trên khóa chính và trả `409` nếu trùng; mã sinh ra mà trùng alias có sẵn thì sinh lại. Cân nhắc xáo trộn ID để mã khó đoán.
 
+- **Canonical Base62 convention:** A valid Base62 short code must match the exact canonical output produced by `encode` (`encode(decode(s)) == s`, length `7..=11`, no redundant leading zeros beyond 7 characters).
+- **Custom alias separation:** Custom aliases do not pass through `base62::decode`; they are validated by a dedicated `validate_alias` function (allowed character set, length bounds, and reserved system paths).
+
 ## 8. Caching
 
 Cache-aside bằng Redis, TTL, eviction LRU. Có negative caching cho code không tồn tại (chống cache penetration) và cơ chế chống stampede (single-flight/lock) cho link nóng.
+
+- **TTL & Invalidation (Phase 2):** `CACHE_TTL_SECS=3600` (clamp `min(TTL, expires_at - now)`), `NEGATIVE_CACHE_TTL_SECS=60`. When `POST /urls` creates a new URL or custom alias, delete/warm up that key in Redis immediately so negative cache entries do not block newly created aliases.
+- **Stampede Protection (Phase 2):** In-process `SingleFlight` coalescing by `short_code` via `tokio` (distributed Redis lock deferred to Phase 3 multi-instance scaling).
+- **Resilience:** Fail-open on Redis errors/timeouts (log warning, increment error metric, and fall back directly to PostgreSQL to preserve 99.9% availability).
 
 ## 9. Quyết định chính (ADR rút gọn)
 
@@ -108,6 +115,15 @@ Dự án phát triển theo SDD kết hợp TDD: doc này là spec và là ngu�
 - Viết test từ spec trước, rồi viết code đến khi test pass.
 - Không sửa hay xóa test để cho pass; chỉ sửa test khi người dùng đồng ý.
 - Số đo thực tế khác dự kiến (load test) thì cập nhật mục 2 và 3, không giữ số cũ.
+- **Ngôn ngữ (bắt buộc):** Luôn viết toàn bộ tài liệu (`docs/`, `README.md`, `CLAUDE.md`, `AGENTS.md`, ADR, plan), code, docstring, chú thích (comment), thông báo lỗi và commit message bằng **tiếng Anh**. (Trao đổi trong chat vẫn theo ngôn ngữ của người dùng).
+
+**Tiêu chuẩn Clean Code (bắt buộc)**
+
+- **Ranh giới lớp rõ ràng:** mọi quy tắc nghiệp vụ và validation (URL, alias, thời hạn `expires_at`, Base62) nằm trong `rust-gon-core`; HTTP handler trong `rust-gon-api` chỉ nhận request, gọi domain/repository và ánh xạ response.
+- **Hàm ngắn, một trách nhiệm:** tách helper khi có truy vấn/logic lặp lại (DRY); không để handler dài hay lặp boilerplate dựng response lỗi — gom ánh xạ lỗi HTTP qua một kiểu `ApiError` (`IntoResponse`).
+- **Kiểu lỗi chính xác theo ngữ cảnh:** tách lỗi read và write khi tập lỗi khác nhau, không để nhánh chết (unreachable error variant) ở nơi gọi; không dùng `unwrap()` / `expect()` trong luồng xử lý request production.
+- **Cấu hình tường minh:** đọc biến môi trường qua struct `Config::from_env()` có giá trị mặc định rõ ràng, không hardcode địa chỉ bind hay kích thước pool rải rác trong `main.rs`.
+- **Kiểm chứng sạch:** mọi thay đổi phải pass `make test` và `make lint` (`cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`) với 0 cảnh báo.
 
 **Công cụ bắt buộc cho agent**
 
@@ -116,13 +132,22 @@ Dự án phát triển theo SDD kết hợp TDD: doc này là spec và là ngu�
 - Ponytail: trước khi viết code, tự hỏi có cần viết không và repo hoặc thư viện chuẩn đã có chưa; chạy /ponytail-review trên diff trước khi báo hoàn thành. Ngoại lệ: các phần cốt lõi được chủ ý tự viết để học (base62, bộ sinh ID, rate limiter, cache-aside) không được thay bằng thư viện có sẵn.
 - Nếu công cụ xung đột với doc này (ví dụ GitNexus tự tạo hoặc ghi đè CLAUDE.md), doc này thắng; người dùng review thay đổi đó trước khi commit.
 
+**Superpowers**
+
+Dùng các skill: `test-driven-development`, `writing-plans`, `executing-plans`, `requesting-code-review`, `verification-before-completion`, `systematic-debugging`. Dùng `brainstorming` chỉ cho tính năng mới ngoài phạm vi doc này.
+
+- Design, plan hoặc ADR do skill tạo ra phải lưu trong `docs/` (`docs/adr/`, `docs/plans/`), không tạo tài liệu song song. Doc này luôn là nguồn sự thật; không lệch khỏi doc khi chưa được đồng ý.
+- Giai đoạn đầu dùng `executing-plans`, không dùng `subagent-driven-development`. Sau khi viết test, agent dừng để người dùng review test rồi mới viết code.
+- Không báo hoàn thành khi chưa chạy `make test` và `make lint` và dẫn kết quả thật.
+- Ponytail vẫn áp dụng, trừ các phần cốt lõi được chủ ý tự viết (mục "Công cụ bắt buộc").
+
 **Phạm vi áp dụng**
 
 | Loại                       | Áp dụng cho                                                 | Cách làm                                                                                                                                                                                                     |
 | -------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | SDD (spec trước)           | Kiến trúc, API, schema, số phi chức năng                    | Design doc, ADR, OpenAPI, migration SQL                                                                                                                                                                      |
 | TDD (test trước, bắt buộc) | Base62, bộ sinh ID, rate limiter, validate URL, cache-aside | `cargo test`; `proptest` cho base62 (encode rồi decode ra ID gốc); đồng hồ giả cho rate limiter; ca biên URL: scheme lạ, quá dài, localhost, địa chỉ nội bộ (SSRF); cache: hit, miss, negative cache, lỗi DB |
-| Integration test           | Repository, alias trùng, hết hạn, queue                     | Testcontainers với Postgres, Redis, RabbitMQ thật, không mock                                                                                                                                                |
+| Integration test           | Repository, alias trùng, hết hạn, queue                     | Real Postgres, Redis, RabbitMQ via `docker compose` in `make test` (or Testcontainers on host with Docker socket), no mocks                                                                 |
 | Load test                  | Các số ở mục 2                                              | k6 trên đường redirect, so trước và sau khi thêm cache                                                                                                                                                       |
 | Không cần TDD              | Handler HTTP mỏng, Dockerfile, wiring                       | Integration test là đủ                                                                                                                                                                                       |
 

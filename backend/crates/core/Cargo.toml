@@ -8,8 +8,10 @@ async-trait.workspace = true
 chrono.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+tokio = { version = "1", features = ["sync"] }
 url.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
+tokio = { version = "1", features = ["macros", "rt", "time"] }

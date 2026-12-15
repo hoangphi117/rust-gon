@@ -1,22 +1,28 @@
+pub mod metrics;
+
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
 use axum::http::{header, HeaderValue, StatusCode};
+use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
+use metrics_exporter_prometheus::PrometheusHandle;
 use rust_gon_core::domain::{
     validate_alias, validate_expires_at, AliasValidationError, ExpiryValidationError, RepoError,
-    StorageError, UrlRepository,
+    StorageError,
 };
+use rust_gon_core::service::CachedUrlService;
 use rust_gon_core::validate_url::{validate_url, UrlValidationError};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub repo: Arc<dyn UrlRepository>,
+    pub service: Arc<CachedUrlService>,
     pub public_base_url: String,
+    pub metrics_handle: PrometheusHandle,
 }
 
 #[derive(Debug, Deserialize)]
@@ -54,7 +60,7 @@ impl IntoResponse for ApiError {
                 tracing::error!(error = %msg, "internal api error");
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "lỗi hệ thống nội bộ".into(),
+                    "internal server error".into(),
                 )
             }
         };
@@ -98,8 +104,10 @@ impl From<StorageError> for ApiError {
 pub fn build_router(state: AppState) -> Router {
     Router::new()
         .route("/health", get(health))
+        .route("/metrics", get(prometheus_metrics))
         .route("/urls", post(create_url))
         .route("/{code}", get(redirect_url))
+        .layer(middleware::from_fn(metrics::track_http_metrics))
         .with_state(state)
 }
 
@@ -107,25 +115,36 @@ async fn health() -> StatusCode {
     StatusCode::OK
 }
 
+async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse {
+    (
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+        )],
+        state.metrics_handle.render(),
+    )
+}
+
 async fn create_url(
     State(state): State<AppState>,
     Json(payload): Json<CreateUrlRequest>,
 ) -> Result<(StatusCode, Json<CreateUrlResponse>), ApiError> {
+    let now = Utc::now();
     let parsed_url = validate_url(&payload.long_url)?;
-    validate_expires_at(payload.expires_at, Utc::now())?;
+    validate_expires_at(payload.expires_at, now)?;
 
     let record = match payload.alias.as_deref() {
         Some(alias) => {
             validate_alias(alias)?;
             state
-                .repo
-                .create_with_alias(alias, parsed_url.as_str(), payload.expires_at)
+                .service
+                .create_with_alias(alias, parsed_url.as_str(), payload.expires_at, now)
                 .await?
         }
         None => {
             state
-                .repo
-                .create_with_generated_code(parsed_url.as_str(), payload.expires_at)
+                .service
+                .create_with_generated_code(parsed_url.as_str(), payload.expires_at, now)
                 .await?
         }
     };
@@ -140,10 +159,10 @@ async fn redirect_url(
     Path(code): Path<String>,
 ) -> Result<Response, ApiError> {
     let record = state
-        .repo
-        .find_active_by_code(&code, Utc::now())
+        .service
+        .resolve_redirect(&code, Utc::now())
         .await?
-        .ok_or_else(|| ApiError::NotFound("không tìm thấy đường dẫn hoặc đã hết hạn".into()))?;
+        .ok_or_else(|| ApiError::NotFound("short link not found or expired".into()))?;
 
     let location = HeaderValue::from_str(&record.long_url)
         .map_err(|err| ApiError::Internal(format!("invalid location header: {err}")))?;

@@ -1,49 +1,61 @@
 ENV ?= dev
 COMPOSE = docker compose --env-file .env.$(ENV) -f docker-compose.yml -f docker-compose.$(ENV).yml
 
-.PHONY: help up down dev logs test lint migrate build loadtest config
+.PHONY: help up down dev logs test lint fmt migrate build loadtest config observability-up observability-down
 
-help: ## Hiển thị danh sách lệnh hỗ trợ
-	@echo "Các lệnh khả dụng (mặc định ENV=dev):"
-	@echo "  make up [ENV=dev|prod]       Bật toàn bộ stack bằng Docker Compose"
-	@echo "  make down [ENV=dev|prod]     Tắt toàn bộ stack"
-	@echo "  make dev                     Chạy backend với hot-reload (cargo-watch)"
-	@echo "  make logs [ENV=dev|prod]     Xem log của các service"
-	@echo "  make test                    Chạy unit, property và integration test"
-	@echo "  make lint                    Chạy cargo fmt --check và cargo clippy"
-	@echo "  make migrate                 Chạy SQL migration (sqlx)"
-	@echo "  make build [ENV=dev|prod]    Build Docker image"
-	@echo "  make loadtest                Chạy k6 trên đường redirect"
-	@echo "  make config [ENV=dev|prod]   Kiểm tra cấu hình docker compose cuối cùng"
+help: ## Show available targets
+	@echo "Available targets (default ENV=dev):"
+	@echo "  make up [ENV=dev|prod]               Start the full Docker Compose stack"
+	@echo "  make down [ENV=dev|prod]             Stop the Docker Compose stack"
+	@echo "  make dev                             Run backend services with hot-reload (cargo-watch)"
+	@echo "  make logs [ENV=dev|prod]             Follow service logs"
+	@echo "  make test                            Run unit, property, and integration tests"
+	@echo "  make lint                            Run cargo fmt --check and cargo clippy"
+	@echo "  make fmt                             Format Rust workspace with cargo fmt"
+	@echo "  make migrate                         Run SQL migrations (sqlx)"
+	@echo "  make build [ENV=dev|prod]            Build Docker images"
+	@echo "  make loadtest                        Run k6 load test against redirect endpoint"
+	@echo "  make config [ENV=dev|prod]           Render resolved Docker Compose configuration"
+	@echo "  make observability-up [ENV=dev|prod] Start Prometheus and Grafana stack"
+	@echo "  make observability-down [ENV=dev|prod] Stop Prometheus and Grafana stack"
 
-up: ## Bật toàn bộ stack bằng Docker Compose
+up: ## Start the full Docker Compose stack
 	$(COMPOSE) up -d
 
-down: ## Tắt toàn bộ stack
+down: ## Stop the Docker Compose stack
 	$(COMPOSE) down
 
-dev: ## Chạy backend với hot-reload
+dev: ## Run backend services with hot-reload
 	$(COMPOSE) up api worker
 
-logs: ## Xem log của service
+logs: ## Follow service logs
 	$(COMPOSE) logs -f
 
-test: ## Chạy unit, property và integration test
-	$(COMPOSE) up -d --wait postgres
+test: ## Run unit, property, and integration tests
+	$(COMPOSE) up -d --wait postgres redis
 	$(COMPOSE) run --rm --no-deps api cargo test --workspace
 
-lint: ## Chạy cargo fmt --check và cargo clippy
+lint: ## Run cargo fmt --check and cargo clippy
 	$(COMPOSE) run --rm --no-deps api sh -c "cargo fmt --check && cargo clippy --workspace --all-targets -- -D warnings"
 
-migrate: ## Chạy SQL migration
+fmt: ## Format Rust workspace with cargo fmt
+	$(COMPOSE) run --rm --no-deps api cargo fmt --all
+
+migrate: ## Run SQL migrations
 	$(COMPOSE) up -d --wait postgres
 	$(COMPOSE) run --rm --no-deps api cargo run -p rust-gon-api -- --migrate-only
 
-build: ## Build Docker image
+build: ## Build Docker images
 	$(COMPOSE) build
 
-loadtest: ## Chạy k6 trên đường redirect
+loadtest: ## Run k6 load test against redirect endpoint
 	$(COMPOSE) --profile loadtest run --rm k6 run /scripts/redirect.js
 
-config: ## Kiểm tra cấu hình Compose cuối cùng
+config: ## Render resolved Docker Compose configuration
 	$(COMPOSE) config
+
+observability-up: ## Start Prometheus and Grafana stack
+	$(COMPOSE) --profile observability up -d
+
+observability-down: ## Stop Prometheus and Grafana stack
+	$(COMPOSE) --profile observability down

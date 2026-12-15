@@ -6,17 +6,17 @@ pub const MAX_URL_LENGTH: usize = 2048;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum UrlValidationError {
-    #[error("URL không được rỗng")]
+    #[error("URL must not be empty")]
     Empty,
-    #[error("URL vượt quá độ dài tối đa {MAX_URL_LENGTH} ký tự")]
+    #[error("URL exceeds maximum length of {MAX_URL_LENGTH} characters")]
     TooLong,
-    #[error("URL không đúng định dạng")]
+    #[error("invalid URL format")]
     InvalidFormat,
-    #[error("scheme không được hỗ trợ: chỉ chấp nhận http hoặc https")]
+    #[error("unsupported URL scheme: only http and https are allowed")]
     UnsupportedScheme,
-    #[error("URL thiếu tên miền hoặc địa chỉ host")]
+    #[error("URL is missing a host")]
     MissingHost,
-    #[error("không chấp nhận địa chỉ nội bộ hoặc loopback (chống SSRF)")]
+    #[error("internal or loopback host is not allowed (SSRF protection)")]
     ForbiddenHost,
 }
 
