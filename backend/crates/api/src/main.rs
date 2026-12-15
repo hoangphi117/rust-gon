@@ -2,11 +2,14 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use rust_gon_api::analytics::AsyncClickPublisher;
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState};
 use rust_gon_core::rate_limiter::RateLimitConfig;
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
+use rust_gon_infra::clickhouse::{ClickHouseAnalyticsRepository, ClickHouseConfig};
 use rust_gon_infra::postgres::PostgresUrlRepository;
+use rust_gon_infra::rabbitmq::{RabbitMqEventPublisher, RabbitTopology};
 use rust_gon_infra::redis_cache::RedisUrlCache;
 use rust_gon_infra::redis_rate_limiter::RedisRateLimiter;
 use sqlx::postgres::PgPoolOptions;
@@ -15,6 +18,10 @@ use tokio::net::TcpListener;
 struct Config {
     database_url: String,
     redis_url: String,
+    rabbitmq_url: String,
+    clickhouse: ClickHouseConfig,
+    analytics_ip_salt: String,
+    analytics_queue_capacity: usize,
     public_base_url: String,
     bind_addr: String,
     db_max_connections: u32,
@@ -29,6 +36,16 @@ impl Config {
         let database_url = std::env::var("DATABASE_URL")
             .map_err(|_| "DATABASE_URL must be set in environment".to_string())?;
         let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://redis:6379".into());
+        let rabbitmq_url = std::env::var("RABBITMQ_URL")
+            .map_err(|_| "RABBITMQ_URL must be set in environment".to_string())?;
+        let clickhouse_url =
+            std::env::var("CLICKHOUSE_URL").unwrap_or_else(|_| "http://clickhouse:8123".into());
+        let clickhouse_user = std::env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "rustgon".into());
+        let clickhouse_password = std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default();
+        let clickhouse_db = std::env::var("CLICKHOUSE_DB").unwrap_or_else(|_| "rustgon".into());
+        let analytics_ip_salt =
+            std::env::var("ANALYTICS_IP_SALT").unwrap_or_else(|_| "rustgon-default-salt".into());
+        let analytics_queue_capacity = parse_positive_env("ANALYTICS_QUEUE_CAPACITY", 10_000usize);
         let public_base_url =
             std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".into());
         let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -41,6 +58,15 @@ impl Config {
         Ok(Self {
             database_url,
             redis_url,
+            rabbitmq_url,
+            clickhouse: ClickHouseConfig {
+                url: clickhouse_url,
+                database: clickhouse_db,
+                user: clickhouse_user,
+                password: clickhouse_password,
+            },
+            analytics_ip_salt,
+            analytics_queue_capacity,
             public_base_url,
             bind_addr,
             db_max_connections,
@@ -99,6 +125,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         negative_ttl: Duration::from_secs(config.negative_cache_ttl_secs),
     };
 
+    let analytics_repo = Arc::new(ClickHouseAnalyticsRepository::new(config.clickhouse)?);
+    analytics_repo.ensure_schema().await?;
+
+    let rabbit_publisher =
+        RabbitMqEventPublisher::connect(&config.rabbitmq_url, RabbitTopology::default()).await?;
+    let click_publisher =
+        AsyncClickPublisher::spawn(Arc::new(rabbit_publisher), config.analytics_queue_capacity);
+
     let service = CachedUrlService::new(
         Arc::new(repo),
         Arc::new(cache),
@@ -109,6 +143,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = AppState {
         service: Arc::new(service),
         rate_limiter: Arc::new(rate_limiter),
+        analytics_repo,
+        click_publisher,
+        analytics_ip_salt: config.analytics_ip_salt,
         public_base_url: config.public_base_url,
         metrics_handle,
     };

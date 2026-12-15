@@ -51,6 +51,10 @@ pub fn record_rate_limit_decision(decision: &'static str) {
     counter!("rate_limit_requests_total", "decision" => decision).increment(1);
 }
 
+pub fn record_analytics_event_dropped(reason: &'static str) {
+    counter!("analytics_events_dropped_total", "reason" => reason).increment(1);
+}
+
 pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     let path = req
         .extensions()

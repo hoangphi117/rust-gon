@@ -8,6 +8,9 @@ services:
   rabbitmq:
     restart: unless-stopped
 
+  clickhouse:
+    restart: unless-stopped
+
   api:
     build:
       target: runtime

@@ -32,7 +32,7 @@ logs: ## Follow service logs
 	$(COMPOSE) logs -f
 
 test: ## Run unit, property, and integration tests
-	$(COMPOSE) up -d --wait postgres redis
+	$(COMPOSE) up -d --wait postgres redis rabbitmq clickhouse
 	$(COMPOSE) run --rm --no-deps api cargo test --workspace
 
 lint: ## Run cargo fmt --check and cargo clippy

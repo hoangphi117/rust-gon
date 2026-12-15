@@ -1,16 +1,20 @@
+pub mod analytics;
 pub mod metrics;
 pub mod rate_limit;
 
 use std::sync::Arc;
 
 use axum::extract::{Path, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
+use rust_gon_core::analytics::{
+    hash_ip, AnalyticsError, AnalyticsRepository, ClickEvent, ClickStats,
+};
 use rust_gon_core::domain::{
     validate_alias, validate_expires_at, AliasValidationError, ExpiryValidationError, RepoError,
     StorageError,
@@ -19,11 +23,17 @@ use rust_gon_core::rate_limiter::RateLimiter;
 use rust_gon_core::service::CachedUrlService;
 use rust_gon_core::validate_url::{validate_url, UrlValidationError};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use crate::analytics::AsyncClickPublisher;
 
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<CachedUrlService>,
     pub rate_limiter: Arc<dyn RateLimiter>,
+    pub analytics_repo: Arc<dyn AnalyticsRepository>,
+    pub click_publisher: AsyncClickPublisher,
+    pub analytics_ip_salt: String,
     pub public_base_url: String,
     pub metrics_handle: PrometheusHandle,
 }
@@ -38,6 +48,23 @@ pub struct CreateUrlRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateUrlResponse {
     pub short_url: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UrlStatsResponse {
+    pub short_code: String,
+    pub total_clicks: u64,
+    pub last_clicked_at: Option<DateTime<Utc>>,
+}
+
+impl From<ClickStats> for UrlStatsResponse {
+    fn from(stats: ClickStats) -> Self {
+        Self {
+            short_code: stats.short_code,
+            total_clicks: stats.total_clicks,
+            last_clicked_at: stats.last_clicked_at,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -104,6 +131,12 @@ impl From<StorageError> for ApiError {
     }
 }
 
+impl From<AnalyticsError> for ApiError {
+    fn from(err: AnalyticsError) -> Self {
+        Self::Internal(err.to_string())
+    }
+}
+
 pub fn build_router(state: AppState) -> Router {
     let post_urls = post(create_url).route_layer(middleware::from_fn_with_state(
         state.clone(),
@@ -114,6 +147,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/health", get(health))
         .route("/metrics", get(prometheus_metrics))
         .route("/urls", post_urls)
+        .route("/urls/{code}/stats", get(get_url_stats))
         .route("/{code}", get(redirect_url))
         .layer(middleware::from_fn(metrics::track_http_metrics))
         .with_state(state)
@@ -162,18 +196,60 @@ async fn create_url(
     Ok((StatusCode::CREATED, Json(CreateUrlResponse { short_url })))
 }
 
+fn header_value_opt(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
 async fn redirect_url(
     State(state): State<AppState>,
     Path(code): Path<String>,
+    headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    let now = Utc::now();
     let record = state
         .service
-        .resolve_redirect(&code, Utc::now())
+        .resolve_redirect(&code, now)
         .await?
         .ok_or_else(|| ApiError::NotFound("short link not found or expired".into()))?;
 
     let location = HeaderValue::from_str(&record.long_url)
         .map_err(|err| ApiError::Internal(format!("invalid location header: {err}")))?;
 
+    let ip_hash = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|ip| hash_ip(ip, &state.analytics_ip_salt));
+
+    let event = ClickEvent {
+        event_id: Uuid::new_v4(),
+        short_code: record.short_code,
+        clicked_at: now,
+        ip_hash,
+        user_agent: header_value_opt(&headers, header::USER_AGENT),
+        referer: header_value_opt(&headers, header::REFERER),
+    };
+    state.click_publisher.try_publish(event);
+
     Ok((StatusCode::FOUND, [(header::LOCATION, location)]).into_response())
+}
+
+async fn get_url_stats(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+) -> Result<Json<UrlStatsResponse>, ApiError> {
+    let _record = state
+        .service
+        .resolve_redirect(&code, Utc::now())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("short link not found or expired".into()))?;
+
+    let stats = state.analytics_repo.get_stats(&code).await?;
+    Ok(Json(UrlStatsResponse::from(stats)))
 }

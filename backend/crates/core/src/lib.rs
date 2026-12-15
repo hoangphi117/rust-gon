@@ -1,6 +1,7 @@
 //! Pure domain logic and traits for the rust-gon URL shortener.
 //! Has no infrastructure dependencies (DB, Redis, RabbitMQ, HTTP).
 
+pub mod analytics;
 pub mod base62;
 pub mod cache;
 pub mod domain;

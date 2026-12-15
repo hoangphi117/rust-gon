@@ -46,6 +46,31 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /urls/{code}/stats:
+    get:
+      summary: Get click statistics for a short URL
+      operationId: getShortUrlStats
+      parameters:
+        - name: code
+          in: path
+          required: true
+          description: Canonical Base62 short code or custom alias
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '200':
+          description: Click statistics (eventually consistent)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UrlStatsResponse'
+        '404':
+          description: Short code does not exist
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /{code}:
     get:
       summary: Redirect to the original URL
@@ -102,6 +127,25 @@ components:
           type: string
           format: uri
           description: Full shortened URL
+    UrlStatsResponse:
+      type: object
+      required:
+        - short_code
+        - total_clicks
+      properties:
+        short_code:
+          type: string
+          description: Short code or custom alias
+        total_clicks:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Total recorded clicks (eventually consistent)
+        last_clicked_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Timestamp of the most recent click in RFC 3339 format, or null if never clicked
     ErrorResponse:
       type: object
       required:
