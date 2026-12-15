@@ -12,6 +12,20 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18.7-alpine3.25
+        env:
+          POSTGRES_USER: rustgon
+          POSTGRES_PASSWORD: rustgon
+          POSTGRES_DB: rustgon
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U rustgon -d rustgon"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 5
     defaults:
       run:
         working-directory: backend
@@ -26,3 +40,5 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+        env:
+          DATABASE_URL: postgres://rustgon:rustgon@localhost:5432/rustgon
