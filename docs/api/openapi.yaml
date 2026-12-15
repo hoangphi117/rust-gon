@@ -1,0 +1,104 @@
+openapi: 3.1.0
+info:
+  title: rust-gon URL Shortener API
+  version: 0.1.0
+  description: Hợp đồng API cho hệ thống rút gọn URL rust-gon (nguồn sự thật dùng chung cho backend và web).
+paths:
+  /urls:
+    post:
+      summary: Tạo link rút gọn mới
+      operationId: createShortUrl
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateUrlRequest'
+      responses:
+        '201':
+          description: Tạo link rút gọn thành công
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateUrlResponse'
+        '400':
+          description: URL không hợp lệ hoặc vi phạm quy tắc đầu vào
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Custom alias đã tồn tại
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Vượt quá giới hạn tần suất (rate limit)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /{code}:
+    get:
+      summary: Redirect tới URL gốc
+      operationId: redirectShortUrl
+      parameters:
+        - name: code
+          in: path
+          required: true
+          description: Short code (Base62 hoặc custom alias)
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '302':
+          description: Chuyển hướng tới URL gốc
+          headers:
+            Location:
+              required: true
+              schema:
+                type: string
+                format: uri
+        '404':
+          description: Short code không tồn tại hoặc đã hết hạn
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+components:
+  schemas:
+    CreateUrlRequest:
+      type: object
+      required:
+        - long_url
+      properties:
+        long_url:
+          type: string
+          format: uri
+          description: URL gốc cần rút gọn (chỉ chấp nhận http/https công khai, chặn SSRF)
+        alias:
+          type: string
+          nullable: true
+          description: Custom alias tùy chọn
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Thời điểm hết hạn theo chuẩn RFC 3339
+    CreateUrlResponse:
+      type: object
+      required:
+        - short_url
+      properties:
+        short_url:
+          type: string
+          format: uri
+          description: URL rút gọn hoàn chỉnh
+    ErrorResponse:
+      type: object
+      required:
+        - error
+      properties:
+        error:
+          type: string

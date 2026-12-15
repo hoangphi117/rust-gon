@@ -1,0 +1,14 @@
+ARG NODE_IMAGE=node:22.24.0-alpine3.25
+ARG NGINX_IMAGE=nginx:1.31-alpine
+
+FROM ${NODE_IMAGE} AS builder
+WORKDIR /app
+COPY web/package.json web/package-lock.json* ./
+RUN npm ci || npm install
+COPY web/ ./
+RUN npm run build
+
+FROM ${NGINX_IMAGE} AS runtime
+COPY --from=builder /app/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]

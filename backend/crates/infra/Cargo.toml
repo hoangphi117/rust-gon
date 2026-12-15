@@ -1,0 +1,17 @@
+[package]
+name = "rust-gon-infra"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+rust-gon-core.workspace = true
+sqlx.workspace = true
+redis.workspace = true
+lapin.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

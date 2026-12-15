@@ -1,0 +1,38 @@
+ARG CARGO_CHEF_IMAGE=lukemathwalker/cargo-chef:0.1.78-rust-1.99.1-alpine3.23
+ARG RUST_IMAGE=rust:1.99.1-alpine3.23
+ARG ALPINE_IMAGE=alpine:3.23
+
+# Stage 0: Dev hot-reload target
+FROM ${RUST_IMAGE} AS dev
+RUN apk add --no-cache musl-dev
+RUN cargo install cargo-watch --locked
+RUN rustup component add rustfmt clippy
+WORKDIR /app
+CMD ["cargo", "watch", "-x", "run -p rust-gon-worker"]
+
+# Stage 1: Chef planner
+FROM ${CARGO_CHEF_IMAGE} AS chef
+WORKDIR /app
+
+FROM chef AS planner
+COPY backend/Cargo.toml backend/Cargo.lock* ./
+COPY backend/crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Stage 2: Build dependencies & binary
+FROM chef AS builder
+RUN apk add --no-cache musl-dev
+COPY --from=planner /app/recipe.json recipe.json
+RUN cargo chef cook --release --recipe-path recipe.json
+COPY backend/Cargo.toml backend/Cargo.lock* ./
+COPY backend/crates ./crates
+COPY backend/migrations ./migrations
+RUN cargo build --release --bin rust-gon-worker
+
+# Stage 3: Minimal Alpine runtime
+FROM ${ALPINE_IMAGE} AS runtime
+RUN addgroup -S rustgon && adduser -S rustgon -G rustgon
+WORKDIR /app
+COPY --from=builder /app/target/release/rust-gon-worker /usr/local/bin/rust-gon-worker
+USER rustgon
+CMD ["rust-gon-worker"]

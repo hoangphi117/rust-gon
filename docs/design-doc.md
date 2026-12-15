@@ -1,0 +1,249 @@
+# Design Doc: Hệ thống rút gọn URL
+
+**Tác giả:** _(tên bạn)_ · **Trạng thái:** Draft · **Cập nhật:** 14/12/2026
+
+## 1. Bối cảnh và mục tiêu
+
+Xây dựng dịch vụ rút gọn URL để củng cố kiến thức system design. Mục tiêu học tập: ước lượng quy mô, sinh ID phân tán, caching, partitioning, rate limiting, xử lý bất đồng bộ. Mỗi công nghệ thêm vào phải có lý do đo được.
+
+**Ngoài phạm vi (giai đoạn đầu):** quản lý tổ chức/phân quyền, thanh toán, phát hiện link độc hại bằng ML.
+
+## 2. Yêu cầu
+
+**Chức năng**
+
+- Tạo link rút gọn từ URL dài, có tùy chọn custom alias và thời hạn.
+- Redirect từ short code sang URL gốc.
+- Thống kê lượt click (bất đồng bộ).
+
+**Phi chức năng (số đo được)**
+
+- Redirect p99 < 20 ms khi cache hit.
+- Cache hit ratio > 90%.
+- Sẵn sàng 99.9%; chấp nhận eventual consistency cho analytics.
+- Không va chạm short code.
+
+## 3. Ước lượng quy mô _(điều chỉnh theo giả định của bạn)_
+
+| Chỉ số        | Giả định            | Kết quả                         |
+| ------------- | ------------------- | ------------------------------- |
+| Link tạo mới  | 100 triệu/tháng     | \~40 ghi/giây                   |
+| Tỉ lệ đọc:ghi | 100:1               | \~4.000 redirect/giây (đỉnh x3) |
+| Lưu trữ 5 năm | 6 tỉ link × \~500 B | \~3 TB                          |
+| Độ dài mã     | Base62, 7 ký tự     | 62^7 ≈ 3,5 nghìn tỉ tổ hợp      |
+
+## 4. Kiến trúc tổng quan
+
+Modular monolith cho phần core (tạo + redirect), chia module rõ ràng; một worker riêng xử lý analytics.
+
+`Client → Nginx (LB, rate limit) → App (N instance, stateless) → Redis (cache) → PostgreSQL (primary + read replica)`
+
+`App → Queue (RabbitMQ) → Analytics worker → ClickHouse`
+
+Tách read path và write path thành hai service chỉ khi load test cho thấy cần scale riêng.
+
+**Công nghệ:** Rust (Axum trên Tokio), sqlx + PostgreSQL, Redis, Nginx. Cargo workspace gồm `core` (domain, trait `UrlRepository`), `api`, `worker`, `infra`; đổi DB sau này chỉ cần thêm một bản cài đặt trait ở `infra`.
+
+## 5. API
+
+- `POST /urls` — body: `long_url`, `alias?`, `expires_at?` → `201` kèm `short_url`. Lỗi: `400` (URL không hợp lệ), `409` (alias trùng), `429` (rate limit).
+- `GET /{code}` — `302` kèm `Location`; `404` nếu không tồn tại hoặc hết hạn.
+
+Dùng **302** để mọi lượt click đi qua server và đếm được (đổi lại tốn tải hơn 301).
+
+## 6. Mô hình dữ liệu
+
+- `urls(short_code text PK, long_url text, user_id uuid, created_at timestamptz, expires_at timestamptz)`: khóa chính `short_code` đảm bảo duy nhất và phục vụ truy vấn của đường redirect.
+- Index `(user_id, created_at DESC)` khi cần liệt kê link theo người dùng, không cần bảng phụ.
+- Hết hạn: lọc theo `expires_at` khi đọc, job định kỳ xóa theo lô các dòng quá hạn.
+- Đọc redirect từ replica (chấp nhận trễ ngắn, có cache phía trước); đọc ngay sau khi tạo link thì đọc từ primary.
+- Khi một primary không đủ: partition theo hash `short_code`, hoặc chuyển sang KV store sau trait `UrlRepository`.
+
+## 7. Sinh short code
+
+Giai đoạn đầu dùng sequence của PostgreSQL rồi mã hóa Base62, nên không va chạm giữa các instance. Khi cần tách khỏi một DB duy nhất, chuyển sang bộ sinh ID phân tán (Snowflake hoặc cấp dải ID qua Redis `INCRBY`). Custom alias dùng `INSERT ... ON CONFLICT DO NOTHING` trên khóa chính và trả `409` nếu trùng; mã sinh ra mà trùng alias có sẵn thì sinh lại. Cân nhắc xáo trộn ID để mã khó đoán.
+
+## 8. Caching
+
+Cache-aside bằng Redis, TTL, eviction LRU. Có negative caching cho code không tồn tại (chống cache penetration) và cơ chế chống stampede (single-flight/lock) cho link nóng.
+
+## 9. Quyết định chính (ADR rút gọn)
+
+| #   | Quyết định                   | Lý do                                                       | Đánh đổi                                                                                                     |
+| --- | ---------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
+| 1   | Modular monolith             | Chức năng nhỏ, làm một mình                                 | Scale từng phần kém linh hoạt hơn                                                                            |
+| 2   | HTTP 302                     | Đếm được click                                              | Tải server cao hơn                                                                                           |
+| 3   | PostgreSQL                   | Ràng buộc duy nhất, transaction, nhẹ RAM, đủ cho quy mô đầu | Một primary chạm trần ghi; scale ngang phải tự chia shard hoặc đổi DB                                        |
+| 4   | Sequence PostgreSQL + Base62 | Không va chạm, đơn giản                                     | Phụ thuộc một primary; đổi sang ID phân tán khi cần                                                          |
+| 5   | Analytics qua queue          | Không làm chậm redirect                                     | Dữ liệu trễ (eventual)                                                                                       |
+| 6   | Rust (Axum, sqlx)            | Độ trễ ổn định, type system chặt, có AI Agent hỗ trợ viết   | Compile lâu, đường cong học dốc                                                                              |
+| 7   | RabbitMQ cho queue           | Nhẹ RAM, ack từng message, crate lapin thuần Rust           | Không replay: ghi click thô vào kho analytics trước khi ack; chuyển Kafka khi cần replay hoặc nhiều consumer |
+
+## 10. Rủi ro và câu hỏi mở
+
+- Link viral dồn tải vào một dòng dữ liệu → cache Redis + local cache phía trước.
+- Xóa link hết hạn làm bảng phình (bloat) → xóa theo lô, theo dõi autovacuum.
+- Một primary là điểm nghẽn ghi và điểm lỗi đơn → read replica, failover; đổi DB nếu load test chạm trần.
+- SSRF/open redirect → validate URL, chặn địa chỉ nội bộ.
+- Code Rust do AI Agent sinh → tự review base62, rate limiter, cache; không cho agent sửa test khi chưa được đồng ý.
+
+## 11. Kiểm chứng và lộ trình
+
+TDD cho base62, bộ sinh ID, rate limiter, validate URL; integration test với Postgres/Redis thật (Testcontainers); load test k6 đối chiếu các số ở mục 2.
+
+1. Monolith Rust + PostgreSQL + Docker Compose.
+2. Redis cache + Prometheus/Grafana, đo hit ratio.
+3. Nhiều instance sau Nginx + rate limit.
+4. Queue + analytics worker (+ ClickHouse).
+5. Tùy chọn: cài thêm ScyllaDB sau trait UrlRepository, so sánh với Postgres, ghi kết quả vào ADR.
+
+## 12. Quy trình phát triển (SDD + TDD)
+
+Dự án phát triển theo SDD kết hợp TDD: doc này là spec và là nguồn sự thật, TDD áp dụng cho logic cốt lõi.
+
+**Quy tắc cho AI Agent**
+
+- Đọc mục spec liên quan trước khi viết code; không tự quyết định kiến trúc, công nghệ hay schema khác với doc.
+- Muốn lệch khỏi spec thì đề xuất sửa doc hoặc thêm dòng ADR ở mục 9 và chờ đồng ý, không tự làm.
+- Viết test từ spec trước, rồi viết code đến khi test pass.
+- Không sửa hay xóa test để cho pass; chỉ sửa test khi người dùng đồng ý.
+- Số đo thực tế khác dự kiến (load test) thì cập nhật mục 2 và 3, không giữ số cũ.
+
+**Công cụ bắt buộc cho agent**
+
+- GitNexus: trước khi sửa code, dùng GitNexus (đồ thị tri thức của repo, qua MCP) để xem phụ thuộc và phạm vi ảnh hưởng; chạy lại gitnexus analyze khi index cũ. Thư mục index .gitnexus/ đưa vào .gitignore.
+- RTK (Rust Token Killer): chạy các lệnh shell có output dài (cargo test, cargo build, git diff, docker compose logs) qua rtk để rút gọn output và tiết kiệm token.
+- Ponytail: trước khi viết code, tự hỏi có cần viết không và repo hoặc thư viện chuẩn đã có chưa; chạy /ponytail-review trên diff trước khi báo hoàn thành. Ngoại lệ: các phần cốt lõi được chủ ý tự viết để học (base62, bộ sinh ID, rate limiter, cache-aside) không được thay bằng thư viện có sẵn.
+- Nếu công cụ xung đột với doc này (ví dụ GitNexus tự tạo hoặc ghi đè CLAUDE.md), doc này thắng; người dùng review thay đổi đó trước khi commit.
+
+**Phạm vi áp dụng**
+
+| Loại                       | Áp dụng cho                                                 | Cách làm                                                                                                                                                                                                     |
+| -------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| SDD (spec trước)           | Kiến trúc, API, schema, số phi chức năng                    | Design doc, ADR, OpenAPI, migration SQL                                                                                                                                                                      |
+| TDD (test trước, bắt buộc) | Base62, bộ sinh ID, rate limiter, validate URL, cache-aside | `cargo test`; `proptest` cho base62 (encode rồi decode ra ID gốc); đồng hồ giả cho rate limiter; ca biên URL: scheme lạ, quá dài, localhost, địa chỉ nội bộ (SSRF); cache: hit, miss, negative cache, lỗi DB |
+| Integration test           | Repository, alias trùng, hết hạn, queue                     | Testcontainers với Postgres, Redis, RabbitMQ thật, không mock                                                                                                                                                |
+| Load test                  | Các số ở mục 2                                              | k6 trên đường redirect, so trước và sau khi thêm cache                                                                                                                                                       |
+| Không cần TDD              | Handler HTTP mỏng, Dockerfile, wiring                       | Integration test là đủ                                                                                                                                                                                       |
+
+**Vòng làm việc cho mỗi đơn vị**
+
+1. Đọc mục spec liên quan.
+2. Viết test từ spec; người dùng review test.
+3. Agent viết code đến khi test pass.
+4. Người dùng review code ở các phần cốt lõi.
+5. Cập nhật spec hoặc ADR nếu có quyết định hay số đo mới.
+
+## 13. Cấu trúc thư mục (monorepo)
+
+Repo là monorepo gồm hai hệ độc lập: Cargo workspace cho backend, npm cho frontend; spec nằm trong `docs/` để agent và người cùng đọc.
+
+```text
+url-shortener/
+├── CLAUDE.md                 # hướng dẫn cho agent: tóm tắt mục 12, trỏ tới docs/
+├── README.md
+├── makefile                  # lệnh chung: test, lint, up, loadtest
+├── docker-compose.yml        # phần chung: service, network, volume
+├── docker-compose.dev.yml    # ghi đè cho dev: mount source, hot-reload, mở cổng
+├── docker-compose.prod.yml   # ghi đè cho prod: image đã build, restart, giới hạn tài nguyên
+├── .env.example
+├── .env.dev.example
+├── .env.prod.example
+├── .gitignore
+├── docs/
+│   ├── design.md             # bản design doc này
+│   ├── adr/                  # mỗi quyết định một file ngắn
+│   └── api/openapi.yaml      # hợp đồng API, dùng chung backend và web
+├── backend/
+│   ├── Cargo.toml            # workspace
+│   ├── Cargo.lock            # commit vào git
+│   ├── migrations/           # SQL migration (sqlx)
+│   └── crates/
+│       ├── core/             # ShortCode, base62, bộ sinh ID, trait UrlRepository / Cache / EventPublisher
+│       ├── api/              # Axum: handler, middleware rate limit
+│       ├── worker/           # consumer RabbitMQ xử lý analytics
+│       └── infra/            # Postgres (sqlx), Redis, RabbitMQ
+├── web/
+│   ├── package.json
+│   └── src/                  # frontend
+├── deploy/
+│   ├── docker/               # Dockerfile cho api, worker, web
+│   ├── nginx/nginx.conf
+│   └── observability/        # Prometheus, Grafana
+├── loadtest/                 # script k6
+└── .github/workflows/        # CI chạy theo từng thư mục
+```
+
+- **Test:** unit test và property test nằm trong từng crate; integration test (Testcontainers) nằm ở `backend/crates/<crate>/tests/`. Logic thuần trong `core` không phụ thuộc hạ tầng.
+- **Hợp đồng API:** `docs/api/openapi.yaml` là nguồn sự thật; web sinh kiểu TypeScript từ file này thay vì viết tay.
+- **Công cụ monorepo:** không cần Nx hay Turborepo; `makefile` ở gốc nối `cargo` và `npm`, CI dùng path filter để chỉ chạy phần có thay đổi.
+- **Frontend:** đề xuất Vite + React + TypeScript (chưa chốt); trang quản lý link là SPA nên không cần SSR.
+- **Đường dẫn:** `GET /{code}` chiếm đường dẫn gốc cho redirect, nên frontend phục vụ ở subdomain riêng hoặc dưới `/app`.
+
+## 14. Quy ước dự án rust-gon
+
+Tên dự án là `rust-gon`, dùng cho thư mục repo, tên image và tên service. Tên package của crate dùng tiền tố `rust-gon-`: `rust-gon-core`, `rust-gon-api`, `rust-gon-worker`, `rust-gon-infra`. Thư mục vẫn là `crates/core`, `crates/api`, v.v. Không đặt tên package là `core` vì trùng crate chuẩn của Rust.
+
+**Lệnh: luôn dùng Makefile**
+
+- Agent không gõ lệnh dài mà chạy qua `make <target>`. Thiếu target thì thêm vào `Makefile` trước rồi mới dùng.
+- Biến `ENV` chọn môi trường, mặc định là `dev`: `make up`, `make up ENV=prod`.
+
+| Target                  | Việc làm                                    |
+| ----------------------- | ------------------------------------------- |
+| `make up` / `make down` | Bật / tắt toàn bộ stack bằng Docker Compose |
+| `make dev`              | Chạy backend với hot-reload                 |
+| `make logs`             | Xem log của service                         |
+| `make test`             | Chạy unit, property và integration test     |
+| `make lint`             | `cargo fmt --check` và `cargo clippy`       |
+| `make migrate`          | Chạy SQL migration                          |
+| `make build`            | Build image                                 |
+| `make loadtest`         | Chạy k6 trên đường redirect                 |
+
+**Môi trường dev và prod**
+
+- Hai file env: `.env.dev` và `.env.prod`. Makefile truyền `--env-file .env.$(ENV)` cho Compose.
+- Chỉ commit `.env.dev.example` và `.env.prod.example`. `.env.dev` và `.env.prod` nằm trong `.gitignore`. Secret prod không commit và agent không được đọc.
+- Compose gồm `docker-compose.yml` (phần chung), `docker-compose.dev.yml` (mount source, hot-reload, mở cổng debug) và `docker-compose.prod.yml` (image đã build, không mount source, restart policy, giới hạn tài nguyên).
+- Log level: `debug` ở dev, `info` ở prod.
+
+**Biến môi trường**
+
+Quy tắc: giá trị thay đổi theo môi trường hoặc là secret thì đặt trong `.env.*`; phần nối dây cố định giữa các service đặt trong file Compose.
+
+| Loại biến                  | Đặt ở                             | Ví dụ                                                     |
+| -------------------------- | --------------------------------- | --------------------------------------------------------- |
+| Secret                     | `.env.dev`, `.env.prod`           | `POSTGRES_PASSWORD`, `RABBITMQ_DEFAULT_PASS`              |
+| Khác nhau giữa dev và prod | `.env.dev`, `.env.prod`           | tag image, `RUST_LOG`, cổng mở ra máy host, `APP_VERSION` |
+| Cố định, không bí mật      | `environment:` trong file Compose | hostname `postgres`, `redis`, cổng nội bộ, tên DB         |
+
+- Mỗi service chỉ nhận biến nó cần: dùng `environment:` liệt kê từng biến bằng nội suy `${...}`, không dùng `env_file:` cho cả file.
+- Mỗi giá trị chỉ khai báo một lần. Không lặp mật khẩu ở cả `POSTGRES_PASSWORD` và `DATABASE_URL` trong env; dựng URL trong Compose:
+
+```yaml
+api:
+  environment:
+    DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+    REDIS_URL: redis://redis:6379
+    RUST_LOG: ${RUST_LOG:-info}
+```
+
+- Biến bắt buộc dùng `${VAR:?}` để thiếu giá trị thì lệnh báo lỗi ngay, không chạy với giá trị rỗng.
+- Mật khẩu trong `DATABASE_URL` phải mã hóa URL nếu có ký tự đặc biệt (`@`, `/`, `:`); hoặc chọn mật khẩu chỉ gồm chữ và số.
+- sqlx kiểm tra SQL lúc compile và chạy trên máy host, nên ở dev `DATABASE_URL` dùng `localhost` kèm cổng đã mở trong `docker-compose.dev.yml`. Hoặc dùng chế độ offline (`cargo sqlx prepare`) và commit thư mục `.sqlx/` để CI không cần DB.
+- Thứ tự ưu tiên: biến shell đè file `.env`; `environment:` đè `env_file:`. Khi một biến có giá trị lạ, chạy `docker compose config` với đúng các cờ của `make` để xem giá trị cuối cùng.
+- Chỉ commit `.env.dev.example` và `.env.prod.example`. `.env.prod` tạm đủ cho dự án học tập; nếu triển khai thật thì chuyển secret sang Docker secrets hoặc secret manager.
+
+**Hot-reload (dev)**
+
+- Backend: `cargo watch -x run` (hoặc `bacon`), chạy qua `make dev`.
+- Trong container dev, mount source và dùng volume riêng cho `target/` và cache cargo để build lại nhanh.
+- Frontend: dùng HMR có sẵn của Vite.
+
+**Docker image**
+
+- Dùng biến thể `-alpine` cho từng stack khi có: `rust` (build), `node` (build web), `postgres`, `redis`, `rabbitmq` (`-management-alpine`), `nginx`.
+- Ghim tag phiên bản cụ thể, không dùng `latest`. Khai báo phiên bản ở một chỗ (biến trong `.env.*` hoặc `ARG`); nâng phiên bản thì chỉ sửa chỗ đó rồi chạy lại `make test`.
+- Rust: build đa tầng trên `rust:<phiên bản>-alpine` (cần `musl-dev`), cache dependency bằng `cargo-chef`, image chạy cuối là `alpine`. Dùng `rustls` thay OpenSSL cho sqlx, lapin và redis.
+- Postgres: ghim major version. Nâng major cần dump/restore hoặc `pg_upgrade`. Không đổi qua lại giữa alpine và Debian khi đã có dữ liệu (collation khác nhau).
+- Stack nào không có biến thể alpine chính thức thì dùng bản mặc định và ghi lý do vào ADR.
