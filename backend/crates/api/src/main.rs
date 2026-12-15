@@ -1,11 +1,14 @@
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState};
+use rust_gon_core::rate_limiter::RateLimitConfig;
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
 use rust_gon_infra::postgres::PostgresUrlRepository;
 use rust_gon_infra::redis_cache::RedisUrlCache;
+use rust_gon_infra::redis_rate_limiter::RedisRateLimiter;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 
@@ -17,6 +20,8 @@ struct Config {
     db_max_connections: u32,
     cache_ttl_secs: u64,
     negative_cache_ttl_secs: u64,
+    rate_limit_rps: f64,
+    rate_limit_burst: u32,
 }
 
 impl Config {
@@ -30,6 +35,8 @@ impl Config {
         let db_max_connections = parse_positive_env("DB_MAX_CONNECTIONS", 10u32);
         let cache_ttl_secs = parse_positive_env("CACHE_TTL_SECS", 3600u64);
         let negative_cache_ttl_secs = parse_positive_env("NEGATIVE_CACHE_TTL_SECS", 60u64);
+        let rate_limit_rps = parse_positive_env("RATE_LIMIT_RPS", 10.0f64);
+        let rate_limit_burst = parse_positive_env("RATE_LIMIT_BURST", 20u32);
 
         Ok(Self {
             database_url,
@@ -39,6 +46,8 @@ impl Config {
             db_max_connections,
             cache_ttl_secs,
             negative_cache_ttl_secs,
+            rate_limit_rps,
+            rate_limit_burst,
         })
     }
 }
@@ -76,6 +85,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let cache = RedisUrlCache::connect(&config.redis_url).await?;
+    let rate_limiter = RedisRateLimiter::connect(
+        &config.redis_url,
+        RateLimitConfig {
+            refill_per_sec: config.rate_limit_rps,
+            burst: config.rate_limit_burst,
+        },
+    )
+    .await?;
     let metrics_handle = init_prometheus();
     let cache_config = CacheConfig {
         positive_ttl: Duration::from_secs(config.cache_ttl_secs),
@@ -91,6 +108,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         service: Arc::new(service),
+        rate_limiter: Arc::new(rate_limiter),
         public_base_url: config.public_base_url,
         metrics_handle,
     };
@@ -98,7 +116,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = build_router(state);
     let listener = TcpListener::bind(&config.bind_addr).await?;
     tracing::info!(addr = %config.bind_addr, "rust-gon-api listening");
-    axum::serve(listener, app).await?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .await?;
 
     Ok(())
 }

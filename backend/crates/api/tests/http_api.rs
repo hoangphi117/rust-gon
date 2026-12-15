@@ -1,19 +1,24 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState, CreateUrlResponse};
+use rust_gon_core::rate_limiter::{
+    RateLimitConfig, RateLimitDecision, RateLimitError, RateLimiter,
+};
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
 use rust_gon_infra::postgres::PostgresUrlRepository;
 use rust_gon_infra::redis_cache::RedisUrlCache;
+use rust_gon_infra::redis_rate_limiter::RedisRateLimiter;
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-async fn setup_app() -> axum::Router {
+async fn setup_app_with_rate_limiter(rate_limiter: Arc<dyn RateLimiter>) -> axum::Router {
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for HTTP integration tests");
     let redis_url =
@@ -45,9 +50,34 @@ async fn setup_app() -> axum::Router {
 
     build_router(AppState {
         service: Arc::new(service),
+        rate_limiter,
         public_base_url: "http://localhost:80".into(),
         metrics_handle,
     })
+}
+
+async fn setup_app() -> axum::Router {
+    let redis_url =
+        std::env::var("REDIS_URL").expect("REDIS_URL must be set for HTTP integration tests");
+    let limiter = RedisRateLimiter::connect(
+        &redis_url,
+        RateLimitConfig {
+            refill_per_sec: 100.0,
+            burst: 100,
+        },
+    )
+    .await
+    .expect("connect redis rate limiter");
+    setup_app_with_rate_limiter(Arc::new(limiter)).await
+}
+
+struct FailingRateLimiter;
+
+#[async_trait]
+impl RateLimiter for FailingRateLimiter {
+    async fn check(&self, _key: &str) -> Result<RateLimitDecision, RateLimitError> {
+        Err(RateLimitError::Backend("redis unavailable".into()))
+    }
 }
 
 #[tokio::test]
@@ -58,6 +88,7 @@ async fn post_urls_and_get_redirect_302() {
         .method("POST")
         .uri("/urls")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("x-real-ip", format!("ip-{}", Uuid::new_v4().simple()))
         .body(Body::from(r#"{"long_url":"https://example.com/hello"}"#))
         .unwrap();
 
@@ -95,6 +126,7 @@ async fn post_urls_rejects_ssrf_with_400() {
         .method("POST")
         .uri("/urls")
         .header(header::CONTENT_TYPE, "application/json")
+        .header("x-real-ip", format!("ip-{}", Uuid::new_v4().simple()))
         .body(Body::from(
             r#"{"long_url":"http://169.254.169.254/latest/meta-data/"}"#,
         ))
@@ -109,6 +141,7 @@ async fn post_urls_duplicate_alias_returns_409() {
     let app = setup_app().await;
     let alias = format!("dup-{}", Uuid::new_v4().simple());
     let payload = format!(r#"{{"long_url":"https://example.com/a","alias":"{alias}"}}"#);
+    let ip = format!("ip-{}", Uuid::new_v4().simple());
 
     let first = app
         .clone()
@@ -117,6 +150,7 @@ async fn post_urls_duplicate_alias_returns_409() {
                 .method("POST")
                 .uri("/urls")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", &ip)
                 .body(Body::from(payload.clone()))
                 .unwrap(),
         )
@@ -130,6 +164,7 @@ async fn post_urls_duplicate_alias_returns_409() {
                 .method("POST")
                 .uri("/urls")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", &ip)
                 .body(Body::from(payload))
                 .unwrap(),
         )
@@ -143,7 +178,6 @@ async fn get_unknown_code_returns_404_and_creating_alias_invalidates_negative_ca
     let app = setup_app().await;
     let alias = format!("neg-{}", Uuid::new_v4().simple());
 
-    // First lookup misses DB and writes a negative cache entry in Redis.
     let miss_res = app
         .clone()
         .oneshot(
@@ -157,7 +191,6 @@ async fn get_unknown_code_returns_404_and_creating_alias_invalidates_negative_ca
         .unwrap();
     assert_eq!(miss_res.status(), StatusCode::NOT_FOUND);
 
-    // Creating a custom alias with that code immediately overwrites the negative cache.
     let payload = format!(r#"{{"long_url":"https://example.com/now-live","alias":"{alias}"}}"#);
     let create_res = app
         .clone()
@@ -166,6 +199,7 @@ async fn get_unknown_code_returns_404_and_creating_alias_invalidates_negative_ca
                 .method("POST")
                 .uri("/urls")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", format!("ip-{}", Uuid::new_v4().simple()))
                 .body(Body::from(payload))
                 .unwrap(),
         )
@@ -188,6 +222,117 @@ async fn get_unknown_code_returns_404_and_creating_alias_invalidates_negative_ca
         hit_res.headers().get(header::LOCATION).unwrap(),
         "https://example.com/now-live"
     );
+}
+
+#[tokio::test]
+async fn post_urls_returns_429_with_retry_after_and_isolates_clients() {
+    let redis_url =
+        std::env::var("REDIS_URL").expect("REDIS_URL must be set for HTTP integration tests");
+    let limiter = RedisRateLimiter::connect(
+        &redis_url,
+        RateLimitConfig {
+            refill_per_sec: 1.0,
+            burst: 2,
+        },
+    )
+    .await
+    .expect("connect redis rate limiter");
+    let app = setup_app_with_rate_limiter(Arc::new(limiter)).await;
+
+    let ip_a = format!("rl-a-{}", Uuid::new_v4().simple());
+    let ip_b = format!("rl-b-{}", Uuid::new_v4().simple());
+
+    for _ in 0..2 {
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/urls")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header("x-real-ip", &ip_a)
+                    .body(Body::from(r#"{"long_url":"https://example.com/rl"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+    }
+
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/urls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", &ip_a)
+                .body(Body::from(r#"{"long_url":"https://example.com/rl"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    let retry_after: u64 = denied
+        .headers()
+        .get(header::RETRY_AFTER)
+        .expect("Retry-After header must be present")
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(retry_after >= 1);
+
+    // Different client IP is unaffected.
+    let other_client = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/urls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", &ip_b)
+                .body(Body::from(r#"{"long_url":"https://example.com/rl-b"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(other_client.status(), StatusCode::CREATED);
+
+    // GET /{code} is not blocked by the POST /urls bucket.
+    let get_res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/nonexistent-after-429")
+                .header("x-real-ip", &ip_a)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn post_urls_fails_open_when_rate_limiter_errors() {
+    let app = setup_app_with_rate_limiter(Arc::new(FailingRateLimiter)).await;
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/urls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", "198.51.100.1")
+                .body(Body::from(
+                    r#"{"long_url":"https://example.com/fail-open"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]

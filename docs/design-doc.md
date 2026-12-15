@@ -18,7 +18,7 @@ Xây dựng dịch vụ rút gọn URL để củng cố kiến thức system de
 
 **Phi chức năng (số đo được)**
 
-- Redirect p99 < 20 ms khi cache hit _(measured Phase 2 k6, 20 VUs, 15s, local Docker dev: **4.01 ms**, ~12,584 req/s, 100% checks passed)_.
+- Redirect p99 < 20 ms khi cache hit _(measured Phase 3 prod via Nginx LB -> 2 replicas, 20 VUs, 15s: **4.20 ms**, ~16,089 req/s, 100% checks passed)_.
 - Cache hit ratio > 90% _(measured Phase 2 k6: **99.99%** — 180,833 hits + 9,569 negative hits / 4 misses, 0 Redis errors)_.
 - Sẵn sàng 99.9%; chấp nhận eventual consistency cho analytics.
 - Không va chạm short code.
@@ -43,6 +43,11 @@ Modular monolith cho phần core (tạo + redirect), chia module rõ ràng; mộ
 Tách read path và write path thành hai service chỉ khi load test cho thấy cần scale riêng.
 
 **Công nghệ:** Rust (Axum trên Tokio), sqlx + PostgreSQL, Redis, Nginx. Cargo workspace gồm `core` (domain, trait `UrlRepository`), `api`, `worker`, `infra`; đổi DB sau này chỉ cần thêm một bản cài đặt trait ở `infra`.
+
+**Rate Limiting & Multi-Instance Nginx (Phase 3 Spec):**
+- **App-level Rate Limiter (`POST /urls`):** Self-written **Token Bucket** in `rust-gon-core` (injectable `Clock` trait for `FakeClock` TDD) backed by an atomic **Redis Lua** store in `rust-gon-infra` shared across all API instances. Env vars: `RATE_LIMIT_RPS=10`, `RATE_LIMIT_BURST=20`. Client key extracted from `X-Real-IP` (set by Nginx from `$remote_addr`, fallback to peer socket IP). Exceeding the limit returns `429 Too Many Requests` with a `Retry-After` header. On Redis errors, fail-open (allow request, log warning, increment `rate_limit_requests_total{decision="error"}`).
+- **Edge Rate Limit (`GET /{code}`):** Protected at Nginx via `limit_req_zone` to avoid adding Redis write latency on the redirect hot path.
+- **Multi-Instance Topology & Hardening:** Run 2+ stateless `api` replicas behind Nginx (`resolver 127.0.0.11` for Docker DNS upstream discovery; no fixed host port on `api` when scaled). Block public `/metrics` at Nginx (`location = /metrics { deny all; }` -> `403`) while Prometheus scrapes all `api` replicas internally via `dns_sd_configs`.
 
 ## 5. API
 
@@ -71,7 +76,7 @@ Giai đoạn đầu dùng sequence của PostgreSQL rồi mã hóa Base62, nên 
 Cache-aside bằng Redis, TTL, eviction LRU. Có negative caching cho code không tồn tại (chống cache penetration) và cơ chế chống stampede (single-flight/lock) cho link nóng.
 
 - **TTL & Invalidation (Phase 2):** `CACHE_TTL_SECS=3600` (clamp `min(TTL, expires_at - now)`), `NEGATIVE_CACHE_TTL_SECS=60`. When `POST /urls` creates a new URL or custom alias, delete/warm up that key in Redis immediately so negative cache entries do not block newly created aliases.
-- **Stampede Protection (Phase 2):** In-process `SingleFlight` coalescing by `short_code` via `tokio` (distributed Redis lock deferred to Phase 3 multi-instance scaling).
+- **Stampede Protection (Phase 2 & 3):** In-process `SingleFlight` coalescing by `short_code` via `tokio` (`Drop` guard for cancellation safety). Retained in Phase 3 for 2–3 API instances (worst-case 2–3 DB queries on hot-key miss is negligible and avoids distributed lock latency/complexity; revisit only at higher replica counts).
 - **Resilience:** Fail-open on Redis errors/timeouts (log warning, increment error metric, and fall back directly to PostgreSQL to preserve 99.9% availability).
 
 ## 9. Quyết định chính (ADR rút gọn)
@@ -147,7 +152,7 @@ Dùng các skill: `test-driven-development`, `writing-plans`, `executing-plans`,
 | -------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | SDD (spec trước)           | Kiến trúc, API, schema, số phi chức năng                    | Design doc, ADR, OpenAPI, migration SQL                                                                                                                                                                      |
 | TDD (test trước, bắt buộc) | Base62, bộ sinh ID, rate limiter, validate URL, cache-aside | `cargo test`; `proptest` cho base62 (encode rồi decode ra ID gốc); đồng hồ giả cho rate limiter; ca biên URL: scheme lạ, quá dài, localhost, địa chỉ nội bộ (SSRF); cache: hit, miss, negative cache, lỗi DB |
-| Integration test           | Repository, alias trùng, hết hạn, queue                     | Real Postgres, Redis, RabbitMQ via `docker compose` in `make test` (or Testcontainers on host with Docker socket), no mocks                                                                 |
+| Integration test           | Repository, alias trùng, hết hạn, queue                     | Real Postgres, Redis, RabbitMQ via `docker compose` in `make test` (or Testcontainers on host with Docker socket), no mocks                                                                                  |
 | Load test                  | Các số ở mục 2                                              | k6 trên đường redirect, so trước và sau khi thêm cache                                                                                                                                                       |
 | Không cần TDD              | Handler HTTP mỏng, Dockerfile, wiring                       | Integration test là đủ                                                                                                                                                                                       |
 
@@ -272,3 +277,81 @@ api:
 - Rust: build đa tầng trên `rust:<phiên bản>-alpine` (cần `musl-dev`), cache dependency bằng `cargo-chef`, image chạy cuối là `alpine`. Dùng `rustls` thay OpenSSL cho sqlx, lapin và redis.
 - Postgres: ghim major version. Nâng major cần dump/restore hoặc `pg_upgrade`. Không đổi qua lại giữa alpine và Debian khi đã có dữ liệu (collation khác nhau).
 - Stack nào không có biến thể alpine chính thức thì dùng bản mặc định và ghi lý do vào ADR.
+
+## 15. Quy ước Git và PR
+
+**Nguyên tắc chung**
+
+- `main` được bảo vệ bằng ruleset: mọi thay đổi (kể cả của agent) đi qua PR, CI (`make lint`, `make test`) phải xanh, merge bằng squash.
+- Agent làm việc trên nhánh riêng, mở PR vào `main`, không push trực tiếp và không tự merge.
+- Mỗi PR một mục đích, nhỏ đủ để review (một task trong plan, một module hoặc một ADR).
+
+**Đặt tên nhánh**
+
+Dạng `<loại>/<phạm-vi>-<mô-tả-ngắn>`, chữ thường, gạch ngang, tiếng Anh không dấu.
+
+| Loại       | Dùng cho                        | Ví dụ                       |
+| ---------- | ------------------------------- | --------------------------- |
+| `feat`     | Tính năng mới                   | `feat/core-base62`          |
+| `fix`      | Sửa lỗi                         | `fix/api-redirect-404`      |
+| `test`     | Chỉ thêm hoặc sửa test          | `test/core-id-generator`    |
+| `docs`     | Doc, ADR, plan, OpenAPI         | `docs/plan-giai-doan-2`     |
+| `refactor` | Đổi cấu trúc, không đổi hành vi | `refactor/infra-repository` |
+| `chore`    | Cấu hình, CI, Docker, Makefile  | `chore/compose-split`       |
+
+Phạm vi lấy theo crate hoặc thư mục: `core`, `api`, `worker`, `infra`, `web`, `deploy`, `docs`.
+
+**Mẫu commit (Conventional Commits)**
+
+```text
+<loại>(<phạm vi>): <mô tả ngắn, thể mệnh lệnh, tối đa ~72 ký tự>
+
+<thân commit, tùy chọn: vì sao đổi, không lặp lại diff>
+
+Refs: docs/design.md mục <số> | docs/plans/<file>.md task <số>
+```
+
+Ví dụ: `feat(core): reject non-canonical base62 codes`.
+
+- Mỗi commit biên dịch được và test qua; tách commit test và commit code khi hữu ích (thể hiện test trước, code sau).
+- Không commit secret, `.env.dev`, `.env.prod`, thư mục `target/`, `.gitnexus/`.
+- Commit plan đã duyệt riêng, trước khi code: `docs(plan): giai đoạn 2`.
+- Đổi lệch spec thì sửa doc hoặc thêm ADR trong cùng PR, ghi rõ ở phần mô tả.
+
+**Mẫu mô tả PR**
+
+```markdown
+## Mục đích
+
+<Một hai câu: làm gì và vì sao.>
+
+## Spec / Plan
+
+- Doc: docs/design.md mục <số>
+- Plan: docs/plans/<file>.md task <số> (nếu có)
+- ADR: <liên kết hoặc "không">
+
+## Thay đổi chính
+
+- <crate / file>: <thay đổi>
+
+## Kiểm chứng
+
+- [ ] Test viết trước, đã được duyệt
+- [ ] `make lint` và `make test` đạt
+- [ ] Số đo liên quan (nếu có): <p99, hit ratio...>
+
+## Lệch spec
+
+<Không có | mô tả chỗ lệch và doc/ADR đã cập nhật>
+
+## Lưu ý cho người review
+
+<Phần cốt lõi cần đọc kỹ, rủi ro, việc làm tiếp theo.>
+```
+
+**Merge**
+
+- Chỉ squash merge; tiêu đề commit squash theo mẫu commit ở trên, thân commit lấy từ mục "Mục đích".
+- Xóa nhánh sau khi merge.
+- PR đổi spec hoặc kiến trúc (doc, ADR) nên tách khỏi PR code khi có thể.

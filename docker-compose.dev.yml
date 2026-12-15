@@ -15,8 +15,6 @@ services:
   api:
     build:
       target: dev
-    ports:
-      - "${API_PORT:-8080}:8080"
     volumes:
       - ./backend:/app
       - cargo_registry:/usr/local/cargo/registry
