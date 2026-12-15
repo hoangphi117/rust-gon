@@ -1,0 +1,148 @@
+name: rust-gon
+
+services:
+  postgres:
+    image: ${POSTGRES_IMAGE:?}
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?}
+      POSTGRES_DB: ${POSTGRES_DB:?}
+    volumes:
+      - postgres_data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:?} -d ${POSTGRES_DB:?}"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rust-gon-net
+
+  redis:
+    image: ${REDIS_IMAGE:?}
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rust-gon-net
+
+  rabbitmq:
+    image: ${RABBITMQ_IMAGE:?}
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_DEFAULT_USER:?}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_DEFAULT_PASS:?}
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - rust-gon-net
+
+  api:
+    image: rust-gon-api:${APP_VERSION:?}
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.api
+      args:
+        CARGO_CHEF_IMAGE: ${CARGO_CHEF_IMAGE:?}
+        RUST_IMAGE: ${RUST_IMAGE:?}
+        ALPINE_IMAGE: ${ALPINE_IMAGE:?}
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      REDIS_URL: redis://redis:6379
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:?}:${RABBITMQ_DEFAULT_PASS:?}@rabbitmq:5672
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?}
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - rust-gon-net
+
+  worker:
+    image: rust-gon-worker:${APP_VERSION:?}
+    build:
+      context: .
+      dockerfile: deploy/docker/Dockerfile.worker
+      args:
+        CARGO_CHEF_IMAGE: ${CARGO_CHEF_IMAGE:?}
+        RUST_IMAGE: ${RUST_IMAGE:?}
+        ALPINE_IMAGE: ${ALPINE_IMAGE:?}
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
+      RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:?}:${RABBITMQ_DEFAULT_PASS:?}@rabbitmq:5672
+      RUST_LOG: ${RUST_LOG:-info}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - rust-gon-net
+
+  nginx:
+    image: ${NGINX_IMAGE:?}
+    volumes:
+      - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    networks:
+      - rust-gon-net
+
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE:?}
+    profiles: ["analytics"]
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+    networks:
+      - rust-gon-net
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:?}
+    profiles: ["observability"]
+    volumes:
+      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    networks:
+      - rust-gon-net
+
+  grafana:
+    image: ${GRAFANA_IMAGE:?}
+    profiles: ["observability"]
+    volumes:
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    networks:
+      - rust-gon-net
+
+  k6:
+    image: ${K6_IMAGE:?}
+    profiles: ["loadtest"]
+    volumes:
+      - ./loadtest:/scripts:ro
+    networks:
+      - rust-gon-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  rabbitmq_data:
+  clickhouse_data:
+  prometheus_data:
+  grafana_data:
+
+networks:
+  rust-gon-net:
+    driver: bridge
