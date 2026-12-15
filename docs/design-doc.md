@@ -49,10 +49,17 @@ Tách read path và write path thành hai service chỉ khi load test cho thấy
 - **Edge Rate Limit (`GET /{code}`):** Protected at Nginx via `limit_req_zone` to avoid adding Redis write latency on the redirect hot path.
 - **Multi-Instance Topology & Hardening:** Run 2+ stateless `api` replicas behind Nginx (`resolver 127.0.0.11` for Docker DNS upstream discovery; no fixed host port on `api` when scaled). Block public `/metrics` at Nginx (`location = /metrics { deny all; }` -> `403`) while Prometheus scrapes all `api` replicas internally via `dns_sd_configs`.
 
+**Async Analytics Pipeline (Phase 4 Spec):**
+- **ClickEvent Schema:** `{ event_id: Uuid, short_code: String, clicked_at: DateTime<Utc>, ip_hash: Option<String>, user_agent: Option<String>, referer: Option<String> }`. Client IP from `X-Real-IP` is hashed via `SHA-256(ip + ANALYTICS_IP_SALT)` to avoid storing raw PII.
+- **Non-Blocking Publish (`rust-gon-api`):** Bounded `tokio::sync::mpsc` channel (`ANALYTICS_QUEUE_CAPACITY=10000`) drained by a background RabbitMQ publisher task. `GET /{code}` only calls `try_send` (zero network await on redirect); if the buffer is full or RabbitMQ is down, drop the event and increment `analytics_events_dropped_total` (fail-open).
+- **RabbitMQ Topology & Worker (`rust-gon-worker`):** Durable direct exchange `rust_gon.events`, durable queue `click_events` (routing key `click.recorded`), and DLQ `click_events.dlq` for malformed JSON (`nack` without requeue). Worker batches up to `ANALYTICS_BATCH_SIZE=100` events or `ANALYTICS_FLUSH_INTERVAL_MS=1000`, inserts into ClickHouse over HTTP (`rustls`), and **only `ack`s** messages after ClickHouse confirms the batch write (per ADR #7); on ClickHouse errors, `nack` with requeue + backoff.
+- **ClickHouse Schema & Stats Query:** Table `click_events` uses `MergeTree` (`PARTITION BY toYYYYMM(clicked_at)`, `ORDER BY (short_code, clicked_at)`). `GET /urls/{code}/stats` checks URL existence (returning `404` if missing) and queries ClickHouse for `{ short_code, total_clicks, last_clicked_at }` (`0` / `null` if no clicks yet; eventual consistency).
+
 ## 5. API
 
 - `POST /urls` — body: `long_url`, `alias?`, `expires_at?` → `201` kèm `short_url`. Lỗi: `400` (URL không hợp lệ), `409` (alias trùng), `429` (rate limit).
 - `GET /{code}` — `302` kèm `Location`; `404` nếu không tồn tại hoặc hết hạn.
+- `GET /urls/{code}/stats` — `200` with `{ short_code, total_clicks, last_clicked_at }` (eventually consistent from ClickHouse); `404` if short code does not exist.
 
 Dùng **302** để mọi lượt click đi qua server và đếm được (đổi lại tốn tải hơn 301).
 

@@ -1,16 +1,21 @@
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use http_body_util::BodyExt;
+use rust_gon_api::analytics::AsyncClickPublisher;
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
-use rust_gon_api::{build_router, AppState, CreateUrlResponse};
+use rust_gon_api::{build_router, AppState, CreateUrlResponse, UrlStatsResponse};
+use rust_gon_core::analytics::{
+    hash_ip, AnalyticsRepository, ClickEvent, EventPublisher, PublishError,
+};
 use rust_gon_core::rate_limiter::{
     RateLimitConfig, RateLimitDecision, RateLimitError, RateLimiter,
 };
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
+use rust_gon_infra::clickhouse::{ClickHouseAnalyticsRepository, ClickHouseConfig};
 use rust_gon_infra::postgres::PostgresUrlRepository;
 use rust_gon_infra::redis_cache::RedisUrlCache;
 use rust_gon_infra::redis_rate_limiter::RedisRateLimiter;
@@ -18,7 +23,47 @@ use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 use uuid::Uuid;
 
-async fn setup_app_with_rate_limiter(rate_limiter: Arc<dyn RateLimiter>) -> axum::Router {
+struct CapturingPublisher {
+    events: Mutex<Vec<ClickEvent>>,
+}
+
+impl CapturingPublisher {
+    fn new() -> Self {
+        Self {
+            events: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<ClickEvent> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+#[async_trait]
+impl EventPublisher for CapturingPublisher {
+    async fn publish_click(&self, event: &ClickEvent) -> Result<(), PublishError> {
+        self.events.lock().unwrap().push(event.clone());
+        Ok(())
+    }
+}
+
+fn test_clickhouse_config() -> ClickHouseConfig {
+    ClickHouseConfig {
+        url: std::env::var("CLICKHOUSE_URL")
+            .expect("CLICKHOUSE_URL must be set for HTTP integration tests"),
+        database: std::env::var("CLICKHOUSE_DB").unwrap_or_else(|_| "rustgon".into()),
+        user: std::env::var("CLICKHOUSE_USER").unwrap_or_else(|_| "rustgon".into()),
+        password: std::env::var("CLICKHOUSE_PASSWORD").unwrap_or_default(),
+    }
+}
+
+async fn setup_app_with_deps(
+    rate_limiter: Arc<dyn RateLimiter>,
+) -> (
+    axum::Router,
+    Arc<ClickHouseAnalyticsRepository>,
+    Arc<CapturingPublisher>,
+) {
     let database_url =
         std::env::var("DATABASE_URL").expect("DATABASE_URL must be set for HTTP integration tests");
     let redis_url =
@@ -38,6 +83,18 @@ async fn setup_app_with_rate_limiter(rate_limiter: Arc<dyn RateLimiter>) -> axum
         .expect("connect redis");
     let metrics_handle = init_prometheus();
 
+    let analytics_repo = Arc::new(
+        ClickHouseAnalyticsRepository::new(test_clickhouse_config())
+            .expect("build clickhouse repo"),
+    );
+    analytics_repo
+        .ensure_schema()
+        .await
+        .expect("ensure clickhouse schema");
+
+    let captured = Arc::new(CapturingPublisher::new());
+    let click_publisher = AsyncClickPublisher::spawn(captured.clone(), 128);
+
     let service = CachedUrlService::new(
         Arc::new(repo),
         Arc::new(cache),
@@ -48,12 +105,21 @@ async fn setup_app_with_rate_limiter(rate_limiter: Arc<dyn RateLimiter>) -> axum
         Arc::new(PrometheusCacheMetrics),
     );
 
-    build_router(AppState {
+    let router = build_router(AppState {
         service: Arc::new(service),
         rate_limiter,
+        analytics_repo: analytics_repo.clone(),
+        click_publisher,
+        analytics_ip_salt: "test-salt".into(),
         public_base_url: "http://localhost:80".into(),
         metrics_handle,
-    })
+    });
+
+    (router, analytics_repo, captured)
+}
+
+async fn setup_app_with_rate_limiter(rate_limiter: Arc<dyn RateLimiter>) -> axum::Router {
+    setup_app_with_deps(rate_limiter).await.0
 }
 
 async fn setup_app() -> axum::Router {
@@ -367,4 +433,139 @@ async fn get_metrics_exposes_prometheus_counters_and_histograms() {
         String::from_utf8(res.into_body().collect().await.unwrap().to_bytes().to_vec()).unwrap();
     assert!(body.contains("http_requests_total"));
     assert!(body.contains("http_request_duration_seconds"));
+}
+
+#[tokio::test]
+async fn get_url_stats_returns_404_for_unknown_code() {
+    let app = setup_app().await;
+    let unknown = format!("missing-{}", Uuid::new_v4().simple());
+
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{unknown}/stats"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn redirect_publishes_hashed_click_event_and_stats_reflect_clickhouse_count() {
+    let redis_url =
+        std::env::var("REDIS_URL").expect("REDIS_URL must be set for HTTP integration tests");
+    let limiter = RedisRateLimiter::connect(
+        &redis_url,
+        RateLimitConfig {
+            refill_per_sec: 100.0,
+            burst: 100,
+        },
+    )
+    .await
+    .expect("connect redis rate limiter");
+    let (app, analytics_repo, captured) = setup_app_with_deps(Arc::new(limiter)).await;
+
+    let alias = format!("st-{}", &Uuid::new_v4().simple().to_string()[..10]);
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/urls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", format!("ip-{}", Uuid::new_v4().simple()))
+                .body(Body::from(format!(
+                    r#"{{"long_url":"https://example.com/stats-target","alias":"{alias}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+
+    // Before any clicks, stats return 200 with total_clicks == 0 and last_clicked_at == None.
+    let initial_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{alias}/stats"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(initial_res.status(), StatusCode::OK);
+    let initial_stats: UrlStatsResponse =
+        serde_json::from_slice(&initial_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(initial_stats.short_code, alias);
+    assert_eq!(initial_stats.total_clicks, 0);
+    assert!(initial_stats.last_clicked_at.is_none());
+
+    // Trigger redirect with client metadata.
+    let redirect_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/{alias}"))
+                .header("x-real-ip", "203.0.113.42")
+                .header(header::USER_AGENT, "rust-gon-test-ua")
+                .header(header::REFERER, "https://ref.example.com/")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(redirect_res.status(), StatusCode::FOUND);
+
+    // Wait briefly for the background publisher task to receive the click event.
+    let mut events = captured.snapshot();
+    for _ in 0..20 {
+        if !events.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        events = captured.snapshot();
+    }
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].short_code, alias);
+    assert_eq!(
+        events[0].ip_hash.as_deref(),
+        Some(hash_ip("203.0.113.42", "test-salt").as_str())
+    );
+    assert_eq!(events[0].user_agent.as_deref(), Some("rust-gon-test-ua"));
+    assert_eq!(
+        events[0].referer.as_deref(),
+        Some("https://ref.example.com/")
+    );
+
+    // Simulate worker flushing that event to ClickHouse, then query stats endpoint.
+    analytics_repo
+        .insert_batch(&events)
+        .await
+        .expect("insert_batch should succeed");
+
+    let updated_res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{alias}/stats"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated_res.status(), StatusCode::OK);
+    let updated_stats: UrlStatsResponse =
+        serde_json::from_slice(&updated_res.into_body().collect().await.unwrap().to_bytes())
+            .unwrap();
+    assert_eq!(updated_stats.short_code, alias);
+    assert_eq!(updated_stats.total_clicks, 1);
+    assert!(updated_stats.last_clicked_at.is_some());
 }

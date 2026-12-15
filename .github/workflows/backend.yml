@@ -35,6 +35,32 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 5
+      rabbitmq:
+        image: rabbitmq:4.4.1-management-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: rustgon
+          RABBITMQ_DEFAULT_PASS: rustgon
+        ports:
+          - 5672:5672
+        options: >-
+          --health-cmd "rabbitmq-diagnostics -q ping"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.3.64.3-alpine
+        env:
+          CLICKHOUSE_USER: rustgon
+          CLICKHOUSE_PASSWORD: rustgon
+          CLICKHOUSE_DB: rustgon
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 8123:8123
+        options: >-
+          --health-cmd "wget -q -O /dev/null http://127.0.0.1:8123/ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
     defaults:
       run:
         working-directory: backend
@@ -52,3 +78,8 @@ jobs:
         env:
           DATABASE_URL: postgres://rustgon:rustgon@localhost:5432/rustgon
           REDIS_URL: redis://localhost:6379
+          RABBITMQ_URL: amqp://rustgon:rustgon@localhost:5672
+          CLICKHOUSE_URL: http://localhost:8123
+          CLICKHOUSE_USER: rustgon
+          CLICKHOUSE_PASSWORD: rustgon
+          CLICKHOUSE_DB: rustgon

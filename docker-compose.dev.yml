@@ -12,6 +12,10 @@ services:
       - "${RABBITMQ_PORT:-5672}:5672"
       - "${RABBITMQ_MGMT_PORT:-15672}:15672"
 
+  clickhouse:
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+
   api:
     build:
       target: dev
