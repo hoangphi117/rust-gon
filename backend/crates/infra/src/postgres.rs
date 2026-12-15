@@ -94,7 +94,7 @@ impl UrlRepository for PostgresUrlRepository {
         }
 
         Err(RepoError::Storage(
-            "vượt quá số lần thử lại khi sinh short code".into(),
+            "exceeded maximum retries while generating short code".into(),
         ))
     }
 

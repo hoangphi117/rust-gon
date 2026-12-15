@@ -57,6 +57,8 @@ services:
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:?}:${POSTGRES_PASSWORD:?}@postgres:5432/${POSTGRES_DB:?}
       REDIS_URL: redis://redis:6379
+      CACHE_TTL_SECS: ${CACHE_TTL_SECS:-3600}
+      NEGATIVE_CACHE_TTL_SECS: ${NEGATIVE_CACHE_TTL_SECS:-60}
       RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:?}:${RABBITMQ_DEFAULT_PASS:?}@rabbitmq:5672
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?}
       RUST_LOG: ${RUST_LOG:-info}
@@ -120,8 +122,13 @@ services:
   grafana:
     image: ${GRAFANA_IMAGE:?}
     profiles: ["observability"]
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
     volumes:
       - grafana_data:/var/lib/grafana
+      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
     depends_on:
       - prometheus
     networks:

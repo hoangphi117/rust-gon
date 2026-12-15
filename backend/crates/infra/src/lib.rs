@@ -1,3 +1,4 @@
-//! Cài đặt hạ tầng (PostgreSQL/sqlx, Redis, RabbitMQ) cho các trait trong `rust-gon-core`.
+//! Infrastructure implementations (PostgreSQL/sqlx, Redis, RabbitMQ) for traits in `rust-gon-core`.
 
 pub mod postgres;
+pub mod redis_cache;

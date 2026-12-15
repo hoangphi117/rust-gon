@@ -84,7 +84,7 @@ async fn find_active_by_code_returns_none_when_expired() {
 async fn generated_code_retries_on_custom_alias_collision() {
     let repo = setup_repo().await;
 
-    // Đọc giá trị sequence hiện tại và đặt trước custom alias trùng với mã kế tiếp.
+    // Read the current sequence value and pre-reserve a custom alias matching the next generated code.
     let current_id: i64 = sqlx::query_scalar("SELECT nextval('url_id_seq')")
         .fetch_one(repo.pool())
         .await

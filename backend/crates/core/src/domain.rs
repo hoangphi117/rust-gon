@@ -25,11 +25,11 @@ impl UrlRecord {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum AliasValidationError {
-    #[error("alias phải có độ dài từ {MIN_ALIAS_LENGTH} đến {MAX_ALIAS_LENGTH} ký tự")]
+    #[error("alias length must be between {MIN_ALIAS_LENGTH} and {MAX_ALIAS_LENGTH} characters")]
     InvalidLength,
-    #[error("alias chỉ được chứa chữ cái ASCII, số, '-' và '_'")]
+    #[error("alias may only contain ASCII letters, digits, '-' and '_'")]
     InvalidCharacter,
-    #[error("alias trùng với đường dẫn hệ thống")]
+    #[error("alias conflicts with a reserved system path")]
     Reserved,
 }
 
@@ -53,7 +53,7 @@ pub fn validate_alias(alias: &str) -> Result<(), AliasValidationError> {
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ExpiryValidationError {
-    #[error("expires_at phải ở trong tương lai")]
+    #[error("expires_at must be in the future")]
     NotInFuture,
 }
 
@@ -69,15 +69,15 @@ pub fn validate_expires_at(
 
 #[derive(Debug, Error)]
 pub enum RepoError {
-    #[error("alias đã tồn tại")]
+    #[error("alias already exists")]
     AliasAlreadyExists,
-    #[error("lỗi lưu trữ: {0}")]
+    #[error("storage error: {0}")]
     Storage(String),
 }
 
 #[derive(Debug, Error)]
 pub enum StorageError {
-    #[error("lỗi lưu trữ: {0}")]
+    #[error("storage error: {0}")]
     Backend(String),
 }
 

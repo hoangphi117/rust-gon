@@ -1,37 +1,57 @@
 use std::sync::Arc;
+use std::time::Duration;
 
+use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState};
+use rust_gon_core::service::{CacheConfig, CachedUrlService};
 use rust_gon_infra::postgres::PostgresUrlRepository;
+use rust_gon_infra::redis_cache::RedisUrlCache;
 use sqlx::postgres::PgPoolOptions;
 use tokio::net::TcpListener;
 
 struct Config {
     database_url: String,
+    redis_url: String,
     public_base_url: String,
     bind_addr: String,
     db_max_connections: u32,
+    cache_ttl_secs: u64,
+    negative_cache_ttl_secs: u64,
 }
 
 impl Config {
     fn from_env() -> Result<Self, String> {
         let database_url = std::env::var("DATABASE_URL")
-            .map_err(|_| "DATABASE_URL phải được khai báo trong môi trường".to_string())?;
+            .map_err(|_| "DATABASE_URL must be set in environment".to_string())?;
+        let redis_url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://redis:6379".into());
         let public_base_url =
             std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".into());
         let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
-        let db_max_connections = std::env::var("DB_MAX_CONNECTIONS")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(10);
+        let db_max_connections = parse_positive_env("DB_MAX_CONNECTIONS", 10u32);
+        let cache_ttl_secs = parse_positive_env("CACHE_TTL_SECS", 3600u64);
+        let negative_cache_ttl_secs = parse_positive_env("NEGATIVE_CACHE_TTL_SECS", 60u64);
 
         Ok(Self {
             database_url,
+            redis_url,
             public_base_url,
             bind_addr,
             db_max_connections,
+            cache_ttl_secs,
+            negative_cache_ttl_secs,
         })
     }
+}
+
+fn parse_positive_env<T>(key: &str, default: T) -> T
+where
+    T: std::str::FromStr + PartialOrd + From<u8>,
+{
+    std::env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<T>().ok())
+        .filter(|v| *v > T::from(0))
+        .unwrap_or(default)
 }
 
 #[tokio::main]
@@ -55,9 +75,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
+    let cache = RedisUrlCache::connect(&config.redis_url).await?;
+    let metrics_handle = init_prometheus();
+    let cache_config = CacheConfig {
+        positive_ttl: Duration::from_secs(config.cache_ttl_secs),
+        negative_ttl: Duration::from_secs(config.negative_cache_ttl_secs),
+    };
+
+    let service = CachedUrlService::new(
+        Arc::new(repo),
+        Arc::new(cache),
+        cache_config,
+        Arc::new(PrometheusCacheMetrics),
+    );
+
     let state = AppState {
-        repo: Arc::new(repo),
+        service: Arc::new(service),
         public_base_url: config.public_base_url,
+        metrics_handle,
     };
 
     let app = build_router(state);
