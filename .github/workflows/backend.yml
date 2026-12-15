@@ -4,10 +4,22 @@ on:
   push:
     paths:
       - 'backend/**'
+      - 'deploy/**'
+      - 'docker-compose*.yml'
       - '.github/workflows/backend.yml'
   pull_request:
     paths:
       - 'backend/**'
+      - 'deploy/**'
+      - 'docker-compose*.yml'
+      - '.github/workflows/backend.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   check:
@@ -66,7 +78,7 @@ jobs:
         working-directory: backend
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@1.99.1
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
@@ -83,3 +95,21 @@ jobs:
           CLICKHOUSE_USER: rustgon
           CLICKHOUSE_PASSWORD: rustgon
           CLICKHOUSE_DB: rustgon
+
+  security-audit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@cargo-audit
+      - run: cargo audit
+
+  compose-validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          docker compose --env-file .env.dev.example -f docker-compose.yml -f docker-compose.dev.yml config -q
+          docker compose --env-file .env.prod.example -f docker-compose.yml -f docker-compose.prod.yml config -q
