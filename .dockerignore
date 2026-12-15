@@ -1,0 +1,8 @@
+.git
+.gitnexus
+.env
+.env.dev
+.env.prod
+backend/target
+web/node_modules
+web/dist

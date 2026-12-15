@@ -34,6 +34,15 @@ services:
       - cargo_git:/usr/local/cargo/git
       - backend_target:/app/target
 
+  web:
+    build:
+      target: dev
+    environment:
+      CHOKIDAR_USEPOLLING: "true"
+    volumes:
+      - ./web:/app
+      - /app/node_modules
+
   nginx:
     ports:
       - "${NGINX_PORT:-80}:80"
