@@ -2,3 +2,4 @@
 
 pub mod postgres;
 pub mod redis_cache;
+pub mod redis_rate_limiter;

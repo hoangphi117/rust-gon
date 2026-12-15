@@ -3,5 +3,8 @@ global:
 
 scrape_configs:
   - job_name: 'rust-gon-api'
-    static_configs:
-      - targets: ['api:8080']
+    dns_sd_configs:
+      - names:
+          - 'api'
+        type: 'A'
+        port: 8080

@@ -10,7 +10,7 @@ export const options = {
   },
 };
 
-const BASE_URL = __ENV.BASE_URL || 'http://api:8080';
+const BASE_URL = __ENV.BASE_URL || 'http://nginx:80';
 const SEED_COUNT = 20;
 
 export function setup() {

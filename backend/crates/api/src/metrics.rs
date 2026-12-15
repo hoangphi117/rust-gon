@@ -47,6 +47,10 @@ impl CacheMetrics for PrometheusCacheMetrics {
     }
 }
 
+pub fn record_rate_limit_decision(decision: &'static str) {
+    counter!("rate_limit_requests_total", "decision" => decision).increment(1);
+}
+
 pub async fn track_http_metrics(req: Request, next: Next) -> Response {
     let path = req
         .extensions()

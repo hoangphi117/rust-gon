@@ -6,3 +6,4 @@ Index of architectural decisions for **rust-gon**. Initial summary decisions are
 | --- | --- | --- |
 | [0001](0001-initial-architecture.md) | Initial Foundation Architecture | Accepted |
 | [0002](0002-redis-cache-and-observability.md) | Redis Cache-Aside Strategy and Prometheus/Grafana Observability | Accepted |
+| [0003](0003-nginx-lb-and-rate-limiting.md) | Multi-Instance Nginx Load Balancing and Distributed Rate Limiting | Accepted |

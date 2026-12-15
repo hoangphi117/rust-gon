@@ -2,11 +2,11 @@ openapi: 3.1.0
 info:
   title: rust-gon URL Shortener API
   version: 0.1.0
-  description: Hợp đồng API cho hệ thống rút gọn URL rust-gon (nguồn sự thật dùng chung cho backend và web).
+  description: Shared API contract for the rust-gon URL shortener (source of truth for backend and web).
 paths:
   /urls:
     post:
-      summary: Tạo link rút gọn mới
+      summary: Create a shortened URL
       operationId: createShortUrl
       requestBody:
         required: true
@@ -16,44 +16,51 @@ paths:
               $ref: '#/components/schemas/CreateUrlRequest'
       responses:
         '201':
-          description: Tạo link rút gọn thành công
+          description: Short URL created successfully
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/CreateUrlResponse'
         '400':
-          description: URL không hợp lệ hoặc vi phạm quy tắc đầu vào
+          description: Invalid URL, alias, or expiration timestamp
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '409':
-          description: Custom alias đã tồn tại
+          description: Custom alias already exists
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
         '429':
-          description: Vượt quá giới hạn tần suất (rate limit)
+          description: Rate limit exceeded
+          headers:
+            Retry-After:
+              required: true
+              description: Whole seconds until the client can retry the request
+              schema:
+                type: integer
+                minimum: 1
           content:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
   /{code}:
     get:
-      summary: Redirect tới URL gốc
+      summary: Redirect to the original URL
       operationId: redirectShortUrl
       parameters:
         - name: code
           in: path
           required: true
-          description: Short code (Base62 hoặc custom alias)
+          description: Canonical Base62 short code or custom alias
           schema:
             type: string
             minLength: 1
       responses:
         '302':
-          description: Chuyển hướng tới URL gốc
+          description: Redirect to original long URL
           headers:
             Location:
               required: true
@@ -61,7 +68,7 @@ paths:
                 type: string
                 format: uri
         '404':
-          description: Short code không tồn tại hoặc đã hết hạn
+          description: Short code not found or expired
           content:
             application/json:
               schema:
@@ -76,16 +83,16 @@ components:
         long_url:
           type: string
           format: uri
-          description: URL gốc cần rút gọn (chỉ chấp nhận http/https công khai, chặn SSRF)
+          description: Original URL to shorten (public http/https only; SSRF targets blocked)
         alias:
           type: string
           nullable: true
-          description: Custom alias tùy chọn
+          description: Optional custom alias (3-64 ASCII alphanumeric, '-', '_')
         expires_at:
           type: string
           format: date-time
           nullable: true
-          description: Thời điểm hết hạn theo chuẩn RFC 3339
+          description: Optional RFC 3339 expiration timestamp in the future
     CreateUrlResponse:
       type: object
       required:
@@ -94,7 +101,7 @@ components:
         short_url:
           type: string
           format: uri
-          description: URL rút gọn hoàn chỉnh
+          description: Full shortened URL
     ErrorResponse:
       type: object
       required:

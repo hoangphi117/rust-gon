@@ -59,6 +59,8 @@ services:
       REDIS_URL: redis://redis:6379
       CACHE_TTL_SECS: ${CACHE_TTL_SECS:-3600}
       NEGATIVE_CACHE_TTL_SECS: ${NEGATIVE_CACHE_TTL_SECS:-60}
+      RATE_LIMIT_RPS: ${RATE_LIMIT_RPS:-10}
+      RATE_LIMIT_BURST: ${RATE_LIMIT_BURST:-20}
       RABBITMQ_URL: amqp://${RABBITMQ_DEFAULT_USER:?}:${RABBITMQ_DEFAULT_PASS:?}@rabbitmq:5672
       PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:?}
       RUST_LOG: ${RUST_LOG:-info}
@@ -69,6 +71,13 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+    deploy:
+      replicas: ${API_REPLICAS:-2}
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
     networks:
       - rust-gon-net
 
@@ -98,7 +107,8 @@ services:
     volumes:
       - ./deploy/nginx/nginx.conf:/etc/nginx/conf.d/default.conf:ro
     depends_on:
-      - api
+      api:
+        condition: service_healthy
     networks:
       - rust-gon-net
 

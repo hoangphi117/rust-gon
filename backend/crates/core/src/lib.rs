@@ -4,5 +4,6 @@
 pub mod base62;
 pub mod cache;
 pub mod domain;
+pub mod rate_limiter;
 pub mod service;
 pub mod validate_url;

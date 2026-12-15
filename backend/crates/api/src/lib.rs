@@ -1,4 +1,5 @@
 pub mod metrics;
+pub mod rate_limit;
 
 use std::sync::Arc;
 
@@ -14,6 +15,7 @@ use rust_gon_core::domain::{
     validate_alias, validate_expires_at, AliasValidationError, ExpiryValidationError, RepoError,
     StorageError,
 };
+use rust_gon_core::rate_limiter::RateLimiter;
 use rust_gon_core::service::CachedUrlService;
 use rust_gon_core::validate_url::{validate_url, UrlValidationError};
 use serde::{Deserialize, Serialize};
@@ -21,6 +23,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<CachedUrlService>,
+    pub rate_limiter: Arc<dyn RateLimiter>,
     pub public_base_url: String,
     pub metrics_handle: PrometheusHandle,
 }
@@ -102,10 +105,15 @@ impl From<StorageError> for ApiError {
 }
 
 pub fn build_router(state: AppState) -> Router {
+    let post_urls = post(create_url).route_layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit::enforce_rate_limit,
+    ));
+
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(prometheus_metrics))
-        .route("/urls", post(create_url))
+        .route("/urls", post_urls)
         .route("/{code}", get(redirect_url))
         .layer(middleware::from_fn(metrics::track_http_metrics))
         .with_state(state)
