@@ -71,6 +71,112 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /urls/{code}/qr:
+    get:
+      summary: Generate a QR code image for a short URL
+      operationId: getShortUrlQr
+      parameters:
+        - name: code
+          in: path
+          required: true
+          description: Canonical Base62 short code or custom alias
+          schema:
+            type: string
+            minLength: 1
+        - name: format
+          in: query
+          required: false
+          description: Output image format
+          schema:
+            type: string
+            enum:
+              - svg
+              - png
+            default: svg
+        - name: size
+          in: query
+          required: false
+          description: Target image width and height in pixels (128-1024)
+          schema:
+            type: integer
+            minimum: 128
+            maximum: 1024
+            default: 256
+        - name: download
+          in: query
+          required: false
+          description: When true, sets Content-Disposition attachment header
+          schema:
+            type: boolean
+            default: false
+        - name: color
+          in: query
+          required: false
+          description: Foreground hex color (6 hex digits, optional leading '#')
+          schema:
+            type: string
+            pattern: '^#?[0-9a-fA-F]{6}$'
+            default: '000000'
+        - name: pattern
+          in: query
+          required: false
+          description: Data module visual pattern
+          schema:
+            type: string
+            enum:
+              - square
+              - rounded
+              - dots
+            default: square
+        - name: corners
+          in: query
+          required: false
+          description: Finder corner eye style
+          schema:
+            type: string
+            enum:
+              - square
+              - rounded
+            default: square
+        - name: frame
+          in: query
+          required: false
+          description: Optional decorative frame around the QR code
+          schema:
+            type: string
+            enum:
+              - none
+              - border
+              - scan_me
+            default: none
+      responses:
+        '200':
+          description: Generated QR code image
+          headers:
+            Cache-Control:
+              schema:
+                type: string
+                example: public, max-age=3600
+          content:
+            image/svg+xml:
+              schema:
+                type: string
+            image/png:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Invalid format or size parameter
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Short code not found or expired
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /{code}:
     get:
       summary: Redirect to the original URL

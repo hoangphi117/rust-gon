@@ -55,6 +55,47 @@ export async function createShortUrl(
   return (await response.json()) as CreateUrlResponse;
 }
 
+export type QrFormat = 'svg' | 'png';
+export type QrPattern = 'square' | 'rounded' | 'dots';
+export type QrCorners = 'square' | 'rounded';
+export type QrFrame = 'none' | 'border' | 'scan_me';
+
+export interface QrStyleOptions {
+  color?: string;
+  pattern?: QrPattern;
+  corners?: QrCorners;
+  frame?: QrFrame;
+}
+
+export function getQrCodeUrl(
+  code: string,
+  format: QrFormat = 'svg',
+  size = 256,
+  download = false,
+  style?: QrStyleOptions,
+): string {
+  const params = new URLSearchParams({
+    format,
+    size: String(size),
+  });
+  if (download) {
+    params.set('download', 'true');
+  }
+  if (style?.color) {
+    params.set('color', style.color.replace(/^#/, ''));
+  }
+  if (style?.pattern && style.pattern !== 'square') {
+    params.set('pattern', style.pattern);
+  }
+  if (style?.corners && style.corners !== 'square') {
+    params.set('corners', style.corners);
+  }
+  if (style?.frame && style.frame !== 'none') {
+    params.set('frame', style.frame);
+  }
+  return `/urls/${encodeURIComponent(code.trim())}/qr?${params.toString()}`;
+}
+
 export async function getShortUrlStats(
   code: string,
   fetchImpl: typeof fetch = fetch,

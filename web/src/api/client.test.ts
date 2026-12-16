@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiClientError, createShortUrl, getShortUrlStats } from './client';
+import { ApiClientError, createShortUrl, getQrCodeUrl, getShortUrlStats } from './client';
 
 function jsonResponse(status: number, body: unknown, headers?: Record<string, string>): Response {
   return new Response(JSON.stringify(body), {
@@ -89,5 +89,21 @@ describe('getShortUrlStats', () => {
       status: 404,
       message: 'short link not found or expired',
     });
+  });
+});
+
+describe('getQrCodeUrl', () => {
+  it('builds SVG preview and PNG download URLs with encoded code and style options', () => {
+    expect(getQrCodeUrl('demo-link')).toBe('/urls/demo-link/qr?format=svg&size=256');
+    expect(
+      getQrCodeUrl('demo-link', 'png', 512, true, {
+        color: '#e85d2a',
+        pattern: 'dots',
+        corners: 'rounded',
+        frame: 'scan_me',
+      }),
+    ).toBe(
+      '/urls/demo-link/qr?format=png&size=512&download=true&color=e85d2a&pattern=dots&corners=rounded&frame=scan_me',
+    );
   });
 });

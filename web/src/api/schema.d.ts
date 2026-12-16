@@ -38,6 +38,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/urls/{code}/qr": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Generate a QR code image for a short URL */
+        get: operations["getShortUrlQr"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/{code}": {
         parameters: {
             query?: never;
@@ -181,6 +198,64 @@ export interface operations {
                 };
             };
             /** @description Short code does not exist */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+        };
+    };
+    getShortUrlQr: {
+        parameters: {
+            query?: {
+                /** @description Output image format */
+                format?: "svg" | "png";
+                /** @description Target image width and height in pixels (128-1024) */
+                size?: number;
+                /** @description When true, sets Content-Disposition attachment header */
+                download?: boolean;
+                /** @description Foreground hex color (6 hex digits, optional leading '#') */
+                color?: string;
+                /** @description Data module visual pattern */
+                pattern?: "square" | "rounded" | "dots";
+                /** @description Finder corner eye style */
+                corners?: "square" | "rounded";
+                /** @description Optional decorative frame around the QR code */
+                frame?: "none" | "border" | "scan_me";
+            };
+            header?: never;
+            path: {
+                /** @description Canonical Base62 short code or custom alias */
+                code: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Generated QR code image */
+            200: {
+                headers: {
+                    "Cache-Control"?: string;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "image/svg+xml": string;
+                    "image/png": string;
+                };
+            };
+            /** @description Invalid format or size parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorResponse"];
+                };
+            };
+            /** @description Short code not found or expired */
             404: {
                 headers: {
                     [name: string]: unknown;
