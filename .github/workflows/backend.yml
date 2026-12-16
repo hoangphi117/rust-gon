@@ -96,6 +96,8 @@ jobs:
           CLICKHOUSE_PASSWORD: rustgon
           CLICKHOUSE_DB: rustgon
           SHORT_CODE_SECRET: rustgon-ci-short-code-secret
+          JWT_SECRET: rustgon-ci-jwt-secret-key-at-least-32-chars
+          COOKIE_SECURE: "false"
 
   security-audit:
     runs-on: ubuntu-latest

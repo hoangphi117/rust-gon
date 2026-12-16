@@ -4,10 +4,270 @@ info:
   version: 0.1.0
   description: Shared API contract for the rust-gon URL shortener (source of truth for backend and web).
 paths:
-  /urls:
+  /auth/register:
     post:
-      summary: Create a shortened URL
+      summary: Register a new user account
+      operationId: registerUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthCredentialsRequest'
+      responses:
+        '201':
+          description: User registered and session cookies issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '400':
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: Email already registered
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /auth/login:
+    post:
+      summary: Sign in with email and password
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AuthCredentialsRequest'
+      responses:
+        '200':
+          description: Signed in and session cookies issued
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          description: Invalid email or password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '429':
+          description: Rate limit exceeded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /auth/refresh:
+    post:
+      summary: Rotate refresh token and issue a fresh access token cookie
+      operationId: refreshSession
+      responses:
+        '200':
+          description: Session refreshed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          description: Missing, expired, or revoked refresh token
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /auth/logout:
+    post:
+      summary: Revoke current refresh token and clear session cookies
+      operationId: logoutUser
+      responses:
+        '204':
+          description: Logged out
+  /auth/me:
+    get:
+      summary: Get the currently authenticated user
+      operationId: getCurrentUser
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: Authenticated user details
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /auth/change-password:
+    post:
+      summary: Change the authenticated user's password and rotate active sessions
+      operationId: changePassword
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password updated and fresh session cookies issued
+        '400':
+          description: Invalid new password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required or incorrect current password
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api-keys:
+    get:
+      summary: List personal API keys for the authenticated user
+      operationId: listApiKeys
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      responses:
+        '200':
+          description: Active API keys (plaintext is never returned)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListApiKeysResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      summary: Create a personal API key (plaintext returned once)
+      operationId: createApiKey
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateApiKeyRequest'
+      responses:
+        '201':
+          description: API key created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CreateApiKeyResponse'
+        '400':
+          description: Invalid API key name
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api-keys/{id}:
+    delete:
+      summary: Revoke a personal API key owned by the authenticated user
+      operationId: revokeApiKey
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '204':
+          description: API key revoked
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: API key not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /urls:
+    get:
+      summary: List shortened URLs owned by the authenticated user (cursor paginated)
+      operationId: listUserUrls
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: cursor
+          in: query
+          required: false
+          description: Opaque keyset pagination cursor from previous response
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Paginated list of user URLs
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ListUrlsResponse'
+        '400':
+          description: Invalid cursor or limit
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    post:
+      summary: Create a shortened URL (anonymous or authenticated)
       operationId: createShortUrl
+      security:
+        - {}
+        - cookieAuth: []
+        - bearerApiKey: []
       requestBody:
         required: true
         content:
@@ -46,10 +306,43 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /urls/{code}:
+    delete:
+      summary: Permanently delete a shortened URL owned by the authenticated user
+      operationId: deleteShortUrl
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
+      parameters:
+        - name: code
+          in: path
+          required: true
+          description: Canonical Base62 short code or custom alias
+          schema:
+            type: string
+            minLength: 1
+      responses:
+        '204':
+          description: Short URL deleted and cache invalidated
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '404':
+          description: Short code not found or not owned by user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /urls/{code}/stats:
     get:
-      summary: Get click statistics for a short URL
+      summary: Get click statistics for a short URL owned by the authenticated user
       operationId: getShortUrlStats
+      security:
+        - cookieAuth: []
+        - bearerApiKey: []
       parameters:
         - name: code
           in: path
@@ -65,8 +358,14 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/UrlStatsResponse'
+        '401':
+          description: Authentication required
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
         '404':
-          description: Short code does not exist
+          description: Short code not found, expired, or not owned by user
           content:
             application/json:
               schema:
@@ -259,3 +558,152 @@ components:
       properties:
         error:
           type: string
+    AuthCredentialsRequest:
+      type: object
+      required:
+        - email
+        - password
+      properties:
+        email:
+          type: string
+          format: email
+        password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    ChangePasswordRequest:
+      type: object
+      required:
+        - current_password
+        - new_password
+      properties:
+        current_password:
+          type: string
+          minLength: 1
+          maxLength: 128
+        new_password:
+          type: string
+          minLength: 8
+          maxLength: 128
+    UserResponse:
+      type: object
+      required:
+        - id
+        - email
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        email:
+          type: string
+          format: email
+        created_at:
+          type: string
+          format: date-time
+    CreateApiKeyRequest:
+      type: object
+      required:
+        - name
+      properties:
+        name:
+          type: string
+          minLength: 1
+          maxLength: 64
+    ApiKeySummary:
+      type: object
+      required:
+        - id
+        - name
+        - key_prefix
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_prefix:
+          type: string
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+        created_at:
+          type: string
+          format: date-time
+    CreateApiKeyResponse:
+      type: object
+      required:
+        - id
+        - name
+        - key_prefix
+        - api_key
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        key_prefix:
+          type: string
+        api_key:
+          type: string
+          description: Plaintext API key (shown once at creation)
+        created_at:
+          type: string
+          format: date-time
+    ListApiKeysResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/ApiKeySummary'
+    UrlItem:
+      type: object
+      required:
+        - short_code
+        - short_url
+        - long_url
+        - created_at
+      properties:
+        short_code:
+          type: string
+        short_url:
+          type: string
+          format: uri
+        long_url:
+          type: string
+          format: uri
+        created_at:
+          type: string
+          format: date-time
+        expires_at:
+          type: string
+          format: date-time
+          nullable: true
+    ListUrlsResponse:
+      type: object
+      required:
+        - items
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/UrlItem'
+        next_cursor:
+          type: string
+          nullable: true
+  securitySchemes:
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: rg_access
+    bearerApiKey:
+      type: http
+      scheme: bearer
+      description: Personal API key prefixed with rg_

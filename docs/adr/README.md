@@ -9,3 +9,4 @@ Index of architectural decisions for **rust-gon**. Initial summary decisions are
 | [0003](0003-nginx-lb-and-rate-limiting.md) | Multi-Instance Nginx Load Balancing and Distributed Rate Limiting | Accepted |
 | [0004](0004-async-analytics-rabbitmq-clickhouse.md) | Async Click Analytics via RabbitMQ and ClickHouse | Accepted |
 | [0005](0005-short-code-obfuscation.md) | Keyed Feistel Obfuscation for Short Code Anti-Enumeration | Accepted |
+| [0006](0006-auth-api-keys-link-management.md) | Authentication, Personal API Keys, and User Link Management | Accepted |

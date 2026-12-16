@@ -15,6 +15,18 @@ const EXACT_ERROR_MAP: Record<string, string> = {
     'That custom alias is unavailable. Please choose another.',
   'alias already exists': 'That custom alias is already taken. Please choose another.',
   'short link not found or expired': 'This short link was not found or has expired.',
+  'short link not found': 'This short link was not found.',
+  'invalid email address': 'Please enter a valid email address.',
+  'password must be between 8 and 128 characters': 'Password must be between 8 and 128 characters.',
+  'email already registered': 'An account with this email already exists.',
+  'invalid email or password': 'Incorrect email or password.',
+  'current password is incorrect': 'Current password is incorrect.',
+  'new password must be different from current password':
+    'New password must be different from your current password.',
+  'authentication required': 'Please sign in to continue.',
+  'API key name must be between 1 and 64 characters':
+    'Please enter a key name between 1 and 64 characters.',
+  'api key not found': 'This API key was already revoked or does not exist.',
   'rate limit exceeded': 'Too many requests. Please wait a moment before trying again.',
   'internal server error': 'Something went wrong on our side. Please try again.',
 };
