@@ -1,9 +1,16 @@
 use chrono::{Duration, Utc};
 use rust_gon_core::base62;
 use rust_gon_core::domain::{RepoError, UrlRepository};
+use rust_gon_core::id_obfuscator::IdObfuscator;
 use rust_gon_infra::postgres::PostgresUrlRepository;
 use sqlx::postgres::PgPoolOptions;
 use uuid::Uuid;
+
+const TEST_SHORT_CODE_SECRET: &str = "test-postgres-short-code-secret";
+
+fn test_obfuscator() -> IdObfuscator {
+    IdObfuscator::from_secret(TEST_SHORT_CODE_SECRET).expect("test secret must be valid")
+}
 
 async fn setup_repo() -> PostgresUrlRepository {
     let database_url =
@@ -14,7 +21,7 @@ async fn setup_repo() -> PostgresUrlRepository {
         .await
         .expect("failed to connect to PostgreSQL");
 
-    let repo = PostgresUrlRepository::new(pool);
+    let repo = PostgresUrlRepository::new(pool, test_obfuscator());
     repo.run_migrations()
         .await
         .expect("failed to run migrations");
@@ -31,7 +38,9 @@ async fn create_with_generated_code_and_find_active() {
         .await
         .expect("create_with_generated_code should succeed");
 
-    assert!(created.short_code.len() >= base62::MIN_CODE_LENGTH);
+    assert_eq!(created.short_code.len(), base62::MIN_CODE_LENGTH);
+    assert!(!created.short_code.starts_with("000000"));
+    assert!(base62::decode(&created.short_code).is_ok());
     assert_eq!(created.long_url, long_url);
 
     let found = repo
@@ -89,7 +98,10 @@ async fn generated_code_retries_on_custom_alias_collision() {
         .fetch_one(repo.pool())
         .await
         .expect("nextval should succeed");
-    let expected_next_code = base62::encode((current_id + 1) as u64);
+    let obfuscated = test_obfuscator()
+        .obfuscate((current_id + 1) as u64)
+        .expect("obfuscate next id should succeed");
+    let expected_next_code = base62::encode(obfuscated);
 
     repo.create_with_alias(&expected_next_code, "https://example.com/reserved", None)
         .await

@@ -5,6 +5,7 @@ pub mod analytics;
 pub mod base62;
 pub mod cache;
 pub mod domain;
+pub mod id_obfuscator;
 pub mod qr;
 pub mod rate_limiter;
 pub mod service;
