@@ -95,6 +95,7 @@ jobs:
           CLICKHOUSE_USER: rustgon
           CLICKHOUSE_PASSWORD: rustgon
           CLICKHOUSE_DB: rustgon
+          SHORT_CODE_SECRET: rustgon-ci-short-code-secret
 
   security-audit:
     runs-on: ubuntu-latest

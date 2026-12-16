@@ -77,6 +77,7 @@ Giai đoạn đầu dùng sequence của PostgreSQL rồi mã hóa Base62, nên 
 
 - **Canonical Base62 convention:** A valid Base62 short code must match the exact canonical output produced by `encode` (`encode(decode(s)) == s`, length `7..=11`, no redundant leading zeros beyond 7 characters).
 - **Custom alias separation:** Custom aliases do not pass through `base62::decode`; they are validated by a dedicated `validate_alias` function (allowed character set, length bounds, and reserved system paths).
+- **Short Code Obfuscation (Anti-Enumeration):** Before `base62::encode`, sequential IDs from `url_id_seq` pass through a keyed 4-round balanced Feistel permutation (`IdObfuscator` in `rust-gon-core`) with cycle-walking over the 42-bit domain `[0, 62^7)` (`3,521,614,606,208` codes, ~3.52 trillion). The round PRF uses `SHA-256(key || round || half_be)` truncated to 21 bits. `SHORT_CODE_SECRET` is required at startup (fail-fast if missing or empty), and `id >= 62^7` returns an explicit `OutOfRange` error. Existing rows remain 100% compatible because lookups match `short_code` directly. See [ADR 0005](adr/0005-short-code-obfuscation.md).
 
 ## 8. Caching
 

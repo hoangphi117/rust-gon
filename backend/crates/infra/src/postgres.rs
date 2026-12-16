@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use rust_gon_core::base62;
 use rust_gon_core::domain::{RepoError, StorageError, UrlRecord, UrlRepository};
+use rust_gon_core::id_obfuscator::IdObfuscator;
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
@@ -31,11 +32,12 @@ impl From<UrlRow> for UrlRecord {
 #[derive(Clone)]
 pub struct PostgresUrlRepository {
     pool: PgPool,
+    obfuscator: IdObfuscator,
 }
 
 impl PostgresUrlRepository {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+    pub fn new(pool: PgPool, obfuscator: IdObfuscator) -> Self {
+        Self { pool, obfuscator }
     }
 
     pub fn pool(&self) -> &PgPool {
@@ -84,7 +86,11 @@ impl UrlRepository for PostgresUrlRepository {
                 .await
                 .map_err(|e| RepoError::Storage(e.to_string()))?;
 
-            let short_code = base62::encode(next_id as u64);
+            let obfuscated = self
+                .obfuscator
+                .obfuscate(next_id as u64)
+                .map_err(|e| RepoError::Storage(e.to_string()))?;
+            let short_code = base62::encode(obfuscated);
             if let Some(record) = self
                 .try_insert_url(&short_code, long_url, expires_at)
                 .await?

@@ -5,6 +5,7 @@ use std::time::Duration;
 use rust_gon_api::analytics::AsyncClickPublisher;
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState};
+use rust_gon_core::id_obfuscator::IdObfuscator;
 use rust_gon_core::rate_limiter::RateLimitConfig;
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
 use rust_gon_infra::clickhouse::{ClickHouseAnalyticsRepository, ClickHouseConfig};
@@ -22,6 +23,7 @@ struct Config {
     clickhouse: ClickHouseConfig,
     analytics_ip_salt: String,
     analytics_queue_capacity: usize,
+    id_obfuscator: IdObfuscator,
     public_base_url: String,
     bind_addr: String,
     db_max_connections: u32,
@@ -46,6 +48,10 @@ impl Config {
         let analytics_ip_salt =
             std::env::var("ANALYTICS_IP_SALT").unwrap_or_else(|_| "rustgon-default-salt".into());
         let analytics_queue_capacity = parse_positive_env("ANALYTICS_QUEUE_CAPACITY", 10_000usize);
+        let short_code_secret = std::env::var("SHORT_CODE_SECRET")
+            .map_err(|_| "SHORT_CODE_SECRET must be set in environment".to_string())?;
+        let id_obfuscator =
+            IdObfuscator::from_secret(&short_code_secret).map_err(|e| e.to_string())?;
         let public_base_url =
             std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".into());
         let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -67,6 +73,7 @@ impl Config {
             },
             analytics_ip_salt,
             analytics_queue_capacity,
+            id_obfuscator,
             public_base_url,
             bind_addr,
             db_max_connections,
@@ -102,7 +109,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&config.database_url)
         .await?;
 
-    let repo = PostgresUrlRepository::new(pool);
+    let repo = PostgresUrlRepository::new(pool, config.id_obfuscator);
     repo.run_migrations().await?;
 
     if std::env::args().any(|arg| arg == "--migrate-only") {

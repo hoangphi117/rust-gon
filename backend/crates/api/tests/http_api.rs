@@ -11,6 +11,7 @@ use rust_gon_api::{build_router, AppState, CreateUrlResponse, UrlStatsResponse};
 use rust_gon_core::analytics::{
     hash_ip, AnalyticsRepository, ClickEvent, EventPublisher, PublishError,
 };
+use rust_gon_core::id_obfuscator::IdObfuscator;
 use rust_gon_core::rate_limiter::{
     RateLimitConfig, RateLimitDecision, RateLimitError, RateLimiter,
 };
@@ -75,7 +76,9 @@ async fn setup_app_with_deps(
         .await
         .expect("connect postgres");
 
-    let repo = PostgresUrlRepository::new(pool);
+    let obfuscator =
+        IdObfuscator::from_secret("test-http-api-short-code-secret").expect("valid test secret");
+    let repo = PostgresUrlRepository::new(pool, obfuscator);
     repo.run_migrations().await.expect("run migrations");
 
     let cache = RedisUrlCache::connect(&redis_url)
