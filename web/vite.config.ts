@@ -17,6 +17,8 @@ export default defineConfig(({ mode }) => {
       },
       proxy: {
         '/urls': 'http://localhost:80',
+        '/auth': 'http://localhost:80',
+        '/api-keys': 'http://localhost:80',
       },
     },
     test: {

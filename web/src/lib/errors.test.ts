@@ -54,4 +54,16 @@ describe('toUserErrorMessage', () => {
     expect(getErrorField(new ApiClientError(400, 'invalid URL format'))).toBe('longUrl');
     expect(getErrorField(new ApiClientError(429, 'rate limit exceeded', 5))).toBeNull();
   });
+
+  it('maps auth and API key errors cleanly', () => {
+    expect(toUserErrorMessage(new ApiClientError(409, 'email already registered'))).toBe(
+      'An account with this email already exists.',
+    );
+    expect(toUserErrorMessage(new ApiClientError(401, 'invalid email or password'))).toBe(
+      'Incorrect email or password.',
+    );
+    expect(toUserErrorMessage(new ApiClientError(404, 'api key not found'))).toBe(
+      'This API key was already revoked or does not exist.',
+    );
+  });
 });

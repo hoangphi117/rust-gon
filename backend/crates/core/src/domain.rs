@@ -6,7 +6,7 @@ use uuid::Uuid;
 
 pub const MIN_ALIAS_LENGTH: usize = 3;
 pub const MAX_ALIAS_LENGTH: usize = 64;
-const RESERVED_ALIASES: &[&str] = &["urls", "health", "metrics", "app"];
+const RESERVED_ALIASES: &[&str] = &["urls", "health", "metrics", "app", "auth", "api-keys"];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UrlRecord {
@@ -81,12 +81,15 @@ pub enum StorageError {
     Backend(String),
 }
 
+use crate::auth::UrlCursor;
+
 #[async_trait]
 pub trait UrlRepository: Send + Sync {
     async fn create_with_generated_code(
         &self,
         long_url: &str,
         expires_at: Option<DateTime<Utc>>,
+        user_id: Option<Uuid>,
     ) -> Result<UrlRecord, RepoError>;
 
     async fn create_with_alias(
@@ -94,6 +97,7 @@ pub trait UrlRepository: Send + Sync {
         alias: &str,
         long_url: &str,
         expires_at: Option<DateTime<Utc>>,
+        user_id: Option<Uuid>,
     ) -> Result<UrlRecord, RepoError>;
 
     async fn find_active_by_code(
@@ -101,6 +105,15 @@ pub trait UrlRepository: Send + Sync {
         code: &str,
         now: DateTime<Utc>,
     ) -> Result<Option<UrlRecord>, StorageError>;
+
+    async fn list_by_user(
+        &self,
+        user_id: Uuid,
+        limit: usize,
+        cursor: Option<&UrlCursor>,
+    ) -> Result<Vec<UrlRecord>, StorageError>;
+
+    async fn delete_by_user(&self, short_code: &str, user_id: Uuid) -> Result<bool, StorageError>;
 }
 
 #[cfg(test)]

@@ -1,4 +1,5 @@
 pub mod analytics;
+pub mod auth;
 pub mod metrics;
 pub mod rate_limit;
 
@@ -8,13 +9,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use metrics_exporter_prometheus::PrometheusHandle;
 use rust_gon_core::analytics::{
     hash_ip, AnalyticsError, AnalyticsRepository, ClickEvent, ClickStats,
 };
+use rust_gon_core::auth::{AuthError, AuthRepository, JwtService, UrlCursor};
 use rust_gon_core::domain::{
     validate_alias, validate_expires_at, AliasValidationError, ExpiryValidationError, RepoError,
     StorageError,
@@ -30,10 +32,14 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::analytics::AsyncClickPublisher;
+use crate::auth::{AuthUser, OptionalAuthUser};
 
 #[derive(Clone)]
 pub struct AppState {
     pub service: Arc<CachedUrlService>,
+    pub auth_repo: Arc<dyn AuthRepository>,
+    pub jwt_service: JwtService,
+    pub cookie_secure: bool,
     pub rate_limiter: Arc<dyn RateLimiter>,
     pub analytics_repo: Arc<dyn AnalyticsRepository>,
     pub click_publisher: AsyncClickPublisher,
@@ -52,6 +58,27 @@ pub struct CreateUrlRequest {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateUrlResponse {
     pub short_url: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct UrlItem {
+    pub short_code: String,
+    pub short_url: String,
+    pub long_url: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ListUrlsResponse {
+    pub items: Vec<UrlItem>,
+    pub next_cursor: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListUrlsQuery {
+    limit: Option<u32>,
+    cursor: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,8 +104,9 @@ pub struct ErrorResponse {
 }
 
 #[derive(Debug)]
-enum ApiError {
+pub enum ApiError {
     BadRequest(String),
+    Unauthorized(String),
     Conflict(String),
     NotFound(String),
     Internal(String),
@@ -88,6 +116,7 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             Self::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            Self::Unauthorized(msg) => (StatusCode::UNAUTHORIZED, msg),
             Self::Conflict(msg) => (StatusCode::CONFLICT, msg),
             Self::NotFound(msg) => (StatusCode::NOT_FOUND, msg),
             Self::Internal(msg) => {
@@ -99,6 +128,23 @@ impl IntoResponse for ApiError {
             }
         };
         (status, Json(ErrorResponse { error: message })).into_response()
+    }
+}
+
+impl From<AuthError> for ApiError {
+    fn from(err: AuthError) -> Self {
+        match err {
+            AuthError::InvalidEmail
+            | AuthError::InvalidPassword
+            | AuthError::InvalidApiKeyName
+            | AuthError::InvalidCursor => Self::BadRequest(err.to_string()),
+            AuthError::EmailAlreadyExists => Self::Conflict(err.to_string()),
+            AuthError::InvalidCredentials | AuthError::Unauthorized => {
+                Self::Unauthorized(err.to_string())
+            }
+            AuthError::EmptyJwtSecret => Self::Internal(err.to_string()),
+            AuthError::Backend(msg) => Self::Internal(msg),
+        }
     }
 }
 
@@ -167,18 +213,33 @@ struct QrQuery {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let post_urls = post(create_url).route_layer(middleware::from_fn_with_state(
-        state.clone(),
-        rate_limit::enforce_rate_limit,
-    ));
+    let rate_limited = Router::new()
+        .route("/urls", post(create_url))
+        .route("/auth/register", post(auth::register))
+        .route("/auth/login", post(auth::login))
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            rate_limit::enforce_rate_limit,
+        ));
 
     Router::new()
         .route("/health", get(health))
         .route("/metrics", get(prometheus_metrics))
-        .route("/urls", post_urls)
+        .route("/auth/refresh", post(auth::refresh))
+        .route("/auth/logout", post(auth::logout))
+        .route("/auth/me", get(auth::me))
+        .route("/auth/change-password", post(auth::change_password))
+        .route(
+            "/api-keys",
+            get(auth::list_api_keys).post(auth::create_api_key),
+        )
+        .route("/api-keys/{id}", delete(auth::revoke_api_key))
+        .route("/urls", get(list_user_urls))
+        .route("/urls/{code}", delete(delete_url))
         .route("/urls/{code}/stats", get(get_url_stats))
         .route("/urls/{code}/qr", get(get_url_qr))
         .route("/{code}", get(redirect_url))
+        .merge(rate_limited)
         .layer(middleware::from_fn(metrics::track_http_metrics))
         .with_state(state)
 }
@@ -199,24 +260,26 @@ async fn prometheus_metrics(State(state): State<AppState>) -> impl IntoResponse 
 
 async fn create_url(
     State(state): State<AppState>,
+    OptionalAuthUser(auth_user): OptionalAuthUser,
     Json(payload): Json<CreateUrlRequest>,
 ) -> Result<(StatusCode, Json<CreateUrlResponse>), ApiError> {
     let now = Utc::now();
     let parsed_url = validate_url(&payload.long_url)?;
     validate_expires_at(payload.expires_at, now)?;
+    let user_id = auth_user.map(|u| u.id);
 
     let record = match payload.alias.as_deref() {
         Some(alias) => {
             validate_alias(alias)?;
             state
                 .service
-                .create_with_alias(alias, parsed_url.as_str(), payload.expires_at, now)
+                .create_with_alias(alias, parsed_url.as_str(), payload.expires_at, user_id, now)
                 .await?
         }
         None => {
             state
                 .service
-                .create_with_generated_code(parsed_url.as_str(), payload.expires_at, now)
+                .create_with_generated_code(parsed_url.as_str(), payload.expires_at, user_id, now)
                 .await?
         }
     };
@@ -224,6 +287,67 @@ async fn create_url(
     let base = state.public_base_url.trim_end_matches('/');
     let short_url = format!("{base}/{}", record.short_code);
     Ok((StatusCode::CREATED, Json(CreateUrlResponse { short_url })))
+}
+
+async fn list_user_urls(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Query(query): Query<ListUrlsQuery>,
+) -> Result<Json<ListUrlsResponse>, ApiError> {
+    let limit = match query.limit {
+        Some(0) => {
+            return Err(ApiError::BadRequest(
+                "limit must be between 1 and 100".into(),
+            ))
+        }
+        Some(n) if n > 100 => {
+            return Err(ApiError::BadRequest(
+                "limit must be between 1 and 100".into(),
+            ))
+        }
+        Some(n) => n,
+        None => 20,
+    };
+
+    let cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(UrlCursor::decode(raw)?),
+        None => None,
+    };
+
+    let (records, next_cursor) = state
+        .service
+        .list_user_urls(user.id, limit as usize, cursor.as_ref())
+        .await?;
+
+    let base = state.public_base_url.trim_end_matches('/');
+    let items = records
+        .into_iter()
+        .map(|r| UrlItem {
+            short_url: format!("{base}/{}", r.short_code),
+            short_code: r.short_code,
+            long_url: r.long_url,
+            created_at: r.created_at,
+            expires_at: r.expires_at,
+        })
+        .collect();
+
+    Ok(Json(ListUrlsResponse {
+        items,
+        next_cursor: next_cursor.map(|c| c.encode()).transpose()?,
+    }))
+}
+
+async fn delete_url(
+    State(state): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(code): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let deleted = state.service.delete_user_url(&code, user.id).await?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::NotFound("short link not found".into()))
+    }
 }
 
 fn header_value_opt(headers: &HeaderMap, name: header::HeaderName) -> Option<String> {
@@ -272,15 +396,17 @@ async fn redirect_url(
 
 async fn get_url_stats(
     State(state): State<AppState>,
+    AuthUser(user): AuthUser,
     Path(code): Path<String>,
 ) -> Result<Json<UrlStatsResponse>, ApiError> {
-    let _record = state
+    let record = state
         .service
         .resolve_redirect(&code, Utc::now())
         .await?
+        .filter(|r| r.user_id == Some(user.id))
         .ok_or_else(|| ApiError::NotFound("short link not found or expired".into()))?;
 
-    let stats = state.analytics_repo.get_stats(&code).await?;
+    let stats = state.analytics_repo.get_stats(&record.short_code).await?;
     Ok(Json(UrlStatsResponse::from(stats)))
 }
 

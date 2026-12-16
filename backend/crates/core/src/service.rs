@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use uuid::Uuid;
 
+use crate::auth::UrlCursor;
 use crate::cache::{CacheEntry, SingleFlight, UrlCache};
 use crate::domain::{RepoError, StorageError, UrlRecord, UrlRepository};
 
@@ -147,11 +149,12 @@ impl CachedUrlService {
         &self,
         long_url: &str,
         expires_at: Option<DateTime<Utc>>,
+        user_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<UrlRecord, RepoError> {
         let record = self
             .repo
-            .create_with_generated_code(long_url, expires_at)
+            .create_with_generated_code(long_url, expires_at, user_id)
             .await?;
         self.warm_or_invalidate_cache(&record, now).await;
         Ok(record)
@@ -162,14 +165,47 @@ impl CachedUrlService {
         alias: &str,
         long_url: &str,
         expires_at: Option<DateTime<Utc>>,
+        user_id: Option<Uuid>,
         now: DateTime<Utc>,
     ) -> Result<UrlRecord, RepoError> {
         let record = self
             .repo
-            .create_with_alias(alias, long_url, expires_at)
+            .create_with_alias(alias, long_url, expires_at, user_id)
             .await?;
         self.warm_or_invalidate_cache(&record, now).await;
         Ok(record)
+    }
+
+    pub async fn list_user_urls(
+        &self,
+        user_id: Uuid,
+        limit: usize,
+        cursor: Option<&UrlCursor>,
+    ) -> Result<(Vec<UrlRecord>, Option<UrlCursor>), StorageError> {
+        let clamped = limit.clamp(1, 100);
+        let mut rows = self.repo.list_by_user(user_id, clamped + 1, cursor).await?;
+        let next_cursor = if rows.len() > clamped {
+            rows.truncate(clamped);
+            rows.last().map(|r| UrlCursor {
+                created_at: r.created_at,
+                short_code: r.short_code.clone(),
+            })
+        } else {
+            None
+        };
+        Ok((rows, next_cursor))
+    }
+
+    pub async fn delete_user_url(
+        &self,
+        short_code: &str,
+        user_id: Uuid,
+    ) -> Result<bool, StorageError> {
+        let deleted = self.repo.delete_by_user(short_code, user_id).await?;
+        if deleted && self.cache.delete(short_code).await.is_err() {
+            self.metrics.record_error();
+        }
+        Ok(deleted)
     }
 }
 
@@ -223,11 +259,12 @@ mod tests {
             &self,
             long_url: &str,
             expires_at: Option<DateTime<Utc>>,
+            user_id: Option<Uuid>,
         ) -> Result<UrlRecord, RepoError> {
             let record = UrlRecord {
                 short_code: "0000001".into(),
                 long_url: long_url.into(),
-                user_id: None,
+                user_id,
                 created_at: Utc::now(),
                 expires_at,
             };
@@ -243,6 +280,7 @@ mod tests {
             alias: &str,
             long_url: &str,
             expires_at: Option<DateTime<Utc>>,
+            user_id: Option<Uuid>,
         ) -> Result<UrlRecord, RepoError> {
             let mut map = self.records.lock().await;
             if map.contains_key(alias) {
@@ -251,7 +289,7 @@ mod tests {
             let record = UrlRecord {
                 short_code: alias.into(),
                 long_url: long_url.into(),
-                user_id: None,
+                user_id,
                 created_at: Utc::now(),
                 expires_at,
             };
@@ -270,6 +308,43 @@ mod tests {
             }
             let map = self.records.lock().await;
             Ok(map.get(code).filter(|r| !r.is_expired(now)).cloned())
+        }
+
+        async fn list_by_user(
+            &self,
+            user_id: Uuid,
+            limit: usize,
+            _cursor: Option<&UrlCursor>,
+        ) -> Result<Vec<UrlRecord>, StorageError> {
+            let map = self.records.lock().await;
+            let mut items: Vec<UrlRecord> = map
+                .values()
+                .filter(|r| r.user_id == Some(user_id))
+                .cloned()
+                .collect();
+            items.sort_by(|a, b| {
+                b.created_at
+                    .cmp(&a.created_at)
+                    .then_with(|| b.short_code.cmp(&a.short_code))
+            });
+            items.truncate(limit);
+            Ok(items)
+        }
+
+        async fn delete_by_user(
+            &self,
+            short_code: &str,
+            user_id: Uuid,
+        ) -> Result<bool, StorageError> {
+            let mut map = self.records.lock().await;
+            if map
+                .get(short_code)
+                .is_some_and(|r| r.user_id == Some(user_id))
+            {
+                map.remove(short_code);
+                return Ok(true);
+            }
+            Ok(false)
         }
     }
 
@@ -501,11 +576,54 @@ mod tests {
         );
 
         let created = service
-            .create_with_alias("custom1", "https://example.com/custom1", None, now)
+            .create_with_alias("custom1", "https://example.com/custom1", None, None, now)
             .await
             .unwrap();
 
         let resolved = service.resolve_redirect("custom1", now).await.unwrap();
         assert_eq!(resolved, Some(created));
+    }
+
+    #[tokio::test]
+    async fn delete_user_url_invalidates_positive_cache() {
+        let now = Utc::now();
+        let owner = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let repo = Arc::new(InMemoryRepo::new());
+        let cache = Arc::new(InMemoryCache::new());
+
+        let service = CachedUrlService::new(
+            repo,
+            cache,
+            CacheConfig::default(),
+            Arc::new(NoopCacheMetrics),
+        );
+
+        let created = service
+            .create_with_alias(
+                "owned1",
+                "https://example.com/owned",
+                None,
+                Some(owner),
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            service.resolve_redirect("owned1", now).await.unwrap(),
+            Some(created)
+        );
+
+        // Non-owner cannot delete.
+        assert!(!service.delete_user_url("owned1", other).await.unwrap());
+        assert!(service
+            .resolve_redirect("owned1", now)
+            .await
+            .unwrap()
+            .is_some());
+
+        // Owner deletes and cache is invalidated immediately.
+        assert!(service.delete_user_url("owned1", owner).await.unwrap());
+        assert_eq!(service.resolve_redirect("owned1", now).await.unwrap(), None);
     }
 }

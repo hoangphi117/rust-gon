@@ -5,11 +5,13 @@ use std::time::Duration;
 use rust_gon_api::analytics::AsyncClickPublisher;
 use rust_gon_api::metrics::{init_prometheus, PrometheusCacheMetrics};
 use rust_gon_api::{build_router, AppState};
+use rust_gon_core::auth::JwtService;
 use rust_gon_core::id_obfuscator::IdObfuscator;
 use rust_gon_core::rate_limiter::RateLimitConfig;
 use rust_gon_core::service::{CacheConfig, CachedUrlService};
 use rust_gon_infra::clickhouse::{ClickHouseAnalyticsRepository, ClickHouseConfig};
 use rust_gon_infra::postgres::PostgresUrlRepository;
+use rust_gon_infra::postgres_auth::PostgresAuthRepository;
 use rust_gon_infra::rabbitmq::{RabbitMqEventPublisher, RabbitTopology};
 use rust_gon_infra::redis_cache::RedisUrlCache;
 use rust_gon_infra::redis_rate_limiter::RedisRateLimiter;
@@ -24,6 +26,8 @@ struct Config {
     analytics_ip_salt: String,
     analytics_queue_capacity: usize,
     id_obfuscator: IdObfuscator,
+    jwt_service: JwtService,
+    cookie_secure: bool,
     public_base_url: String,
     bind_addr: String,
     db_max_connections: u32,
@@ -52,6 +56,12 @@ impl Config {
             .map_err(|_| "SHORT_CODE_SECRET must be set in environment".to_string())?;
         let id_obfuscator =
             IdObfuscator::from_secret(&short_code_secret).map_err(|e| e.to_string())?;
+        let jwt_secret = std::env::var("JWT_SECRET")
+            .map_err(|_| "JWT_SECRET must be set in environment".to_string())?;
+        let jwt_service = JwtService::from_secret(&jwt_secret).map_err(|e| e.to_string())?;
+        let cookie_secure = std::env::var("COOKIE_SECURE")
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
         let public_base_url =
             std::env::var("PUBLIC_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".into());
         let bind_addr = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
@@ -74,6 +84,8 @@ impl Config {
             analytics_ip_salt,
             analytics_queue_capacity,
             id_obfuscator,
+            jwt_service,
+            cookie_secure,
             public_base_url,
             bind_addr,
             db_max_connections,
@@ -109,6 +121,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .connect(&config.database_url)
         .await?;
 
+    let auth_repo = Arc::new(PostgresAuthRepository::new(pool.clone()));
     let repo = PostgresUrlRepository::new(pool, config.id_obfuscator);
     repo.run_migrations().await?;
 
@@ -149,6 +162,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let state = AppState {
         service: Arc::new(service),
+        auth_repo,
+        jwt_service: config.jwt_service,
+        cookie_secure: config.cookie_secure,
         rate_limiter: Arc::new(rate_limiter),
         analytics_repo,
         click_publisher,

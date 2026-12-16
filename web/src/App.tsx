@@ -1,37 +1,47 @@
-import { FormEvent, useEffect, useState } from "react";
+import { FormEvent, useEffect, useRef, useState } from "react";
 import brandIcon from "./assets/icons/favicon-192x192.png";
 import {
   ApiClientError,
   createShortUrl,
+  deleteShortUrl,
+  getCurrentUser,
   getQrCodeUrl,
   getShortUrlStats,
-  type CreateUrlResponse,
+  listUserUrls,
+  logoutUser,
   type QrCorners,
   type QrFrame,
   type QrPattern,
   type QrStyleOptions,
+  type UrlItem,
   type UrlStatsResponse,
+  type UserResponse,
 } from "./api/client";
+import { AuthModal } from "./components/AuthModal";
+import { ProfileView } from "./components/ProfileView";
 import { QrPreviewGraphic } from "./components/QrPreviewGraphic";
-import { extractShortCode, formatTimestamp, toUtcRfc3339 } from "./lib/format";
+import { extractShortCode, toUtcRfc3339 } from "./lib/format";
 import {
   getErrorField,
   toUserErrorMessage,
   type FormField,
 } from "./lib/errors";
-import {
-  clearLedger,
-  loadLedger,
-  removeLedgerEntry,
-  saveLedgerEntry,
-  type LedgerEntry,
-} from "./lib/ledger";
+import { saveLedgerEntry } from "./lib/ledger";
 
 type CreateMode = "link" | "qr";
+type LinkSubmitAction = "link" | "link_and_qr";
+type PageView = "home" | "profile";
 
 interface ErrorNotice {
   isRateLimit: boolean;
   message: string;
+}
+
+interface ShortLinkResultItem {
+  shortCode: string;
+  shortUrl: string;
+  longUrl: string;
+  includeQr: boolean;
 }
 
 interface QrResult {
@@ -71,11 +81,20 @@ export function App() {
   const [retryCountdown, setRetryCountdown] = useState<number>(0);
 
   // Separate result states so Short Link and QR Code flows never overlap.
-  const [linkResult, setLinkResult] = useState<CreateUrlResponse | null>(null);
+  const [linkAction, setLinkAction] = useState<LinkSubmitAction>("link");
+  const [splitMenuOpen, setSplitMenuOpen] = useState(false);
+  const splitMenuRef = useRef<HTMLDivElement | null>(null);
+  const [linkResults, setLinkResults] = useState<ShortLinkResultItem[]>([]);
   const [qrResult, setQrResult] = useState<QrResult | null>(null);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const [ledger, setLedger] = useState<LedgerEntry[]>(() => loadLedger());
+  const [view, setView] = useState<PageView>("home");
+  const [currentUser, setCurrentUser] = useState<UserResponse | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [myLinks, setMyLinks] = useState<UrlItem[]>([]);
+  const [myLinksCursor, setMyLinksCursor] = useState<string | null>(null);
+  const [myLinksLoading, setMyLinksLoading] = useState(false);
+  const [myLinksError, setMyLinksError] = useState<string | null>(null);
 
   const [lookupInput, setLookupInput] = useState("");
   const [statsLoading, setStatsLoading] = useState(false);
@@ -102,6 +121,97 @@ export function App() {
     setExpiresLocal("");
     setMintError(null);
     setInvalidField(null);
+  }
+
+  async function loadMyLinks(cursor: string | null = null, append = false) {
+    setMyLinksLoading(true);
+    setMyLinksError(null);
+    try {
+      const page = await listUserUrls({ limit: 20, cursor });
+      setMyLinks((prev) => (append ? [...prev, ...page.items] : page.items));
+      setMyLinksCursor(page.next_cursor ?? null);
+    } catch (err) {
+      setMyLinksError(toUserErrorMessage(err));
+    } finally {
+      setMyLinksLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    let active = true;
+    getCurrentUser()
+      .then((user) => {
+        if (!active) {
+          return;
+        }
+        setCurrentUser(user);
+        if (user) {
+          void loadMyLinks(null, false);
+        }
+      })
+      .catch(() => {
+        // Keep anonymous mode if auth check fails transiently.
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  function handleAuthenticated(user: UserResponse) {
+    setCurrentUser(user);
+    void loadMyLinks(null, false);
+  }
+
+  async function handleSignOut() {
+    try {
+      await logoutUser();
+    } finally {
+      setCurrentUser(null);
+      setView("home");
+      setLinkAction("link");
+      setSplitMenuOpen(false);
+      setMyLinks([]);
+      setMyLinksCursor(null);
+      setMyLinksError(null);
+    }
+  }
+
+  useEffect(() => {
+    if (!splitMenuOpen) {
+      return;
+    }
+    const handleOutsideClick = (event: MouseEvent) => {
+      if (
+        splitMenuRef.current &&
+        !splitMenuRef.current.contains(event.target as Node)
+      ) {
+        setSplitMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setSplitMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleOutsideClick);
+    window.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleOutsideClick);
+      window.removeEventListener("keydown", handleKeyDown);
+    };
+  }, [splitMenuOpen]);
+
+  async function handleDeleteMyLink(shortCode: string) {
+    setMyLinksError(null);
+    try {
+      await deleteShortUrl(shortCode);
+      setMyLinks((prev) => prev.filter((item) => item.short_code !== shortCode));
+      if (stats?.short_code === shortCode) {
+        setStats(null);
+      }
+    } catch (err) {
+      setMyLinksError(toUserErrorMessage(err));
+    }
   }
 
   useEffect(() => {
@@ -151,17 +261,23 @@ export function App() {
 
   function handleModeSwitch(nextMode: CreateMode) {
     setMode(nextMode);
+    setSplitMenuOpen(false);
     setMintError(null);
     setInvalidField(null);
   }
 
   async function handleMintSubmit(event: FormEvent) {
     event.preventDefault();
+    setSplitMenuOpen(false);
+
+    if (mode === "qr" && !currentUser) {
+      setAuthModalOpen(true);
+      return;
+    }
+
     setMintError(null);
     setInvalidField(null);
-    if (mode === "link") {
-      setLinkResult(null);
-    } else {
+    if (mode === "qr") {
       setQrResult(null);
     }
 
@@ -188,7 +304,17 @@ export function App() {
 
       const code = extractShortCode(created.short_url);
       if (mode === "link") {
-        setLinkResult(created);
+        const includeQr = Boolean(currentUser) && linkAction === "link_and_qr";
+        setLinkResults((prev) => [
+          {
+            shortCode: code,
+            shortUrl: created.short_url,
+            longUrl: trimmedUrl,
+            includeQr,
+          },
+          ...prev.filter((item) => item.shortCode !== code),
+        ]);
+        setLongUrl("");
         setAlias("");
         setExpiresLocal("");
       } else {
@@ -199,16 +325,18 @@ export function App() {
           expiresInput: expiresLocal,
         });
       }
-      setLedger(
+      if (currentUser) {
+        void loadMyLinks(null, false);
+        void fetchStatsForCode(code);
+      } else {
         saveLedgerEntry({
           shortCode: code,
           shortUrl: created.short_url,
           longUrl: trimmedUrl,
           createdAt: new Date().toISOString(),
           expiresAt,
-        }),
-      );
-      void fetchStatsForCode(code);
+        });
+      }
     } catch (err) {
       setInvalidField(getErrorField(err));
       if (err instanceof ApiClientError) {
@@ -235,7 +363,11 @@ export function App() {
   return (
     <div className="shell">
       <header className="topbar">
-        <div className="brand-lockup">
+        <button
+          type="button"
+          className="brand-lockup brand-lockup--btn"
+          onClick={() => setView("home")}
+        >
           <img
             src={brandIcon}
             alt="rust-gon logo"
@@ -247,14 +379,66 @@ export function App() {
             <span className="eyebrow">rust-gon</span>
             <h1 className="brand-title">Shorten &amp; Track Links</h1>
           </div>
-        </div>
-        <div className="spec-badge">
-          <span className="pulse-dot" aria-hidden="true" />
-          <span>Online</span>
+        </button>
+        <div className="topbar-actions">
+          {currentUser ? (
+            <>
+              <button
+                type="button"
+                className={`account-email-btn ${view === "profile" ? "account-email-btn--active" : ""}`}
+                title={`Open profile (${currentUser.email})`}
+                onClick={() => setView("profile")}
+              >
+                {currentUser.email}
+              </button>
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => void handleSignOut()}
+              >
+                Sign Out
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="btn btn-secondary btn-sm"
+              onClick={() => setAuthModalOpen(true)}
+            >
+              Sign In
+            </button>
+          )}
         </div>
       </header>
 
       <main className="deck">
+        {view === "profile" && currentUser ? (
+          <ProfileView
+            user={currentUser}
+            onBack={() => setView("home")}
+            lookupInput={lookupInput}
+            onLookupInputChange={(val) => {
+              setLookupInput(val);
+              if (statsError) {
+                setStatsError(null);
+              }
+            }}
+            statsLoading={statsLoading}
+            statsError={statsError?.message ?? null}
+            stats={stats}
+            onLookupSubmit={handleLookupSubmit}
+            onFetchStatsForCode={(code) => void fetchStatsForCode(code)}
+            myLinks={myLinks}
+            myLinksCursor={myLinksCursor}
+            myLinksLoading={myLinksLoading}
+            myLinksError={myLinksError}
+            copiedKey={copiedKey}
+            onCopy={(text, key) => void handleCopy(text, key)}
+            onRefreshLinks={() => void loadMyLinks(null, false)}
+            onLoadMoreLinks={() => void loadMyLinks(myLinksCursor, true)}
+            onDeleteLink={(code) => void handleDeleteMyLink(code)}
+          />
+        ) : (
         <section className="panel" aria-labelledby="mint-heading">
           <div className="mode-tabs" role="tablist" aria-label="Creation mode">
             <button
@@ -344,17 +528,143 @@ export function App() {
                         }
                       }}
                     />
-                    <button
-                      type="submit"
-                      className="url-bar-btn"
-                      disabled={submitting || retryCountdown > 0}
-                    >
-                      {retryCountdown > 0
-                        ? `Wait (${retryCountdown}s)`
-                        : submitting
-                          ? "Shortening..."
-                          : "Shorten URL"}
-                    </button>
+                    {currentUser ? (
+                      <div className="url-bar-split" ref={splitMenuRef}>
+                        <button
+                          type="submit"
+                          className="url-bar-btn url-bar-btn--main"
+                          disabled={submitting || retryCountdown > 0}
+                        >
+                          {retryCountdown > 0
+                            ? `Wait (${retryCountdown}s)`
+                            : submitting
+                              ? "Shortening..."
+                              : linkAction === "link_and_qr"
+                                ? "Shorten & QR"
+                                : "Shorten URL"}
+                        </button>
+                        <span className="url-bar-divider" aria-hidden="true" />
+                        <button
+                          type="button"
+                          className="url-bar-caret"
+                          aria-label="More shorten options"
+                          aria-haspopup="menu"
+                          aria-expanded={splitMenuOpen}
+                          disabled={submitting || retryCountdown > 0}
+                          onClick={() => setSplitMenuOpen((prev) => !prev)}
+                        >
+                          <svg
+                            width="16"
+                            height="16"
+                            viewBox="0 0 24 24"
+                            fill="none"
+                            stroke="currentColor"
+                            strokeWidth="2.4"
+                            strokeLinecap="round"
+                            strokeLinejoin="round"
+                            aria-hidden="true"
+                          >
+                            <polyline points="6 9 12 15 18 9" />
+                          </svg>
+                        </button>
+                        {splitMenuOpen && (
+                          <div className="split-menu" role="menu">
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={linkAction === "link"}
+                              className={`split-menu-item ${
+                                linkAction === "link"
+                                  ? "split-menu-item--active"
+                                  : ""
+                              }`}
+                              onClick={() => {
+                                setLinkAction("link");
+                                setSplitMenuOpen(false);
+                              }}
+                            >
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                                <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                              </svg>
+                              <span className="split-menu-copy">
+                                <span className="split-menu-title">
+                                  Shorten URL
+                                </span>
+                                <span className="split-menu-desc">
+                                  Create a short link only
+                                </span>
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitemradio"
+                              aria-checked={linkAction === "link_and_qr"}
+                              className={`split-menu-item ${
+                                linkAction === "link_and_qr"
+                                  ? "split-menu-item--active"
+                                  : ""
+                              }`}
+                              onClick={() => {
+                                setLinkAction("link_and_qr");
+                                setSplitMenuOpen(false);
+                              }}
+                            >
+                              <svg
+                                width="16"
+                                height="16"
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2"
+                                strokeLinecap="round"
+                                strokeLinejoin="round"
+                                aria-hidden="true"
+                              >
+                                <rect x="3" y="3" width="7" height="7" rx="1" />
+                                <rect x="14" y="3" width="7" height="7" rx="1" />
+                                <rect x="3" y="14" width="7" height="7" rx="1" />
+                                <path d="M14 14h3v3h-3z" />
+                                <path d="M20 14v.01" />
+                                <path d="M20 20h.01" />
+                                <path d="M14 20h3" />
+                                <path d="M20 17v1" />
+                              </svg>
+                              <span className="split-menu-copy">
+                                <span className="split-menu-title">
+                                  Shorten URL &amp; QR Code
+                                </span>
+                                <span className="split-menu-desc">
+                                  Generate both link and downloadable QR
+                                </span>
+                              </span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <button
+                        type="submit"
+                        className="url-bar-btn"
+                        disabled={submitting || retryCountdown > 0}
+                      >
+                        {retryCountdown > 0
+                          ? `Wait (${retryCountdown}s)`
+                          : submitting
+                            ? "Shortening..."
+                            : "Shorten URL"}
+                      </button>
+                    )}
                   </div>
                   {mintError && invalidField === "longUrl" && (
                     <p className="field-error" role="alert">
@@ -428,31 +738,140 @@ export function App() {
                 )}
               </form>
 
-              {linkResult && (
-                <div className="result-card" aria-live="polite">
-                  <span className="result-label">Short Link Ready</span>
-                  <div className="result-url">{linkResult.short_url}</div>
-                  <div className="result-actions">
-                    <button
-                      type="button"
-                      className="btn btn-primary"
-                      onClick={() =>
-                        void handleCopy(linkResult.short_url, "mint-result")
-                      }
-                    >
-                      {copiedKey === "mint-result"
-                        ? "Copied!"
-                        : "Copy Short URL"}
-                    </button>
-                    <a
-                      className="btn btn-secondary"
-                      href={linkResult.short_url}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Open Link
-                    </a>
-                  </div>
+              {linkResults.length > 0 && (
+                <div className="short-results-box" aria-live="polite">
+                  <ul className="short-results-list">
+                    {linkResults.map((item) => (
+                      <li
+                        key={item.shortCode}
+                        className={`short-result-item ${
+                          item.includeQr ? "short-result-item--with-qr" : ""
+                        }`}
+                      >
+                        <div className="short-result-row">
+                          <span className="short-result-long" title={item.longUrl}>
+                            {item.longUrl}
+                          </span>
+                          <div className="short-result-pill">
+                            <svg
+                              className="short-result-icon"
+                              width="15"
+                              height="15"
+                              viewBox="0 0 24 24"
+                              fill="none"
+                              stroke="currentColor"
+                              strokeWidth="2"
+                              strokeLinecap="round"
+                              strokeLinejoin="round"
+                              aria-hidden="true"
+                            >
+                              <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                              <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                            </svg>
+                            <a
+                              className="short-result-link"
+                              href={item.shortUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              {item.shortUrl}
+                            </a>
+                            <button
+                              type="button"
+                              className="short-result-copy-btn"
+                              aria-label={`Copy ${item.shortUrl}`}
+                              title={
+                                copiedKey === `short-${item.shortCode}`
+                                  ? "Copied!"
+                                  : "Copy short URL"
+                              }
+                              onClick={() =>
+                                void handleCopy(
+                                  item.shortUrl,
+                                  `short-${item.shortCode}`,
+                                )
+                              }
+                            >
+                              {copiedKey === `short-${item.shortCode}` ? (
+                                <svg
+                                  width="15"
+                                  height="15"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2.4"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <polyline points="20 6 9 17 4 12" />
+                                </svg>
+                              ) : (
+                                <svg
+                                  width="15"
+                                  height="15"
+                                  viewBox="0 0 24 24"
+                                  fill="none"
+                                  stroke="currentColor"
+                                  strokeWidth="2"
+                                  strokeLinecap="round"
+                                  strokeLinejoin="round"
+                                  aria-hidden="true"
+                                >
+                                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                                </svg>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {item.includeQr && (
+                          <div className="short-result-qr-strip">
+                            <div className="short-result-qr-thumb">
+                              <img
+                                src={getQrCodeUrl(item.shortCode, "svg", 256)}
+                                alt={`QR code for ${item.shortUrl}`}
+                                width={64}
+                                height={64}
+                              />
+                            </div>
+                            <div className="short-result-qr-meta">
+                              <span className="short-result-qr-title">
+                                QR Code Ready
+                              </span>
+                              <div className="short-result-qr-actions">
+                                <a
+                                  className="btn btn-secondary btn-sm"
+                                  href={getQrCodeUrl(
+                                    item.shortCode,
+                                    "png",
+                                    512,
+                                    true,
+                                  )}
+                                  download
+                                >
+                                  Download PNG
+                                </a>
+                                <a
+                                  className="btn btn-ghost btn-sm"
+                                  href={getQrCodeUrl(
+                                    item.shortCode,
+                                    "svg",
+                                    512,
+                                    true,
+                                  )}
+                                  download
+                                >
+                                  Download SVG
+                                </a>
+                              </div>
+                            </div>
+                          </div>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
                 </div>
               )}
             </>
@@ -738,7 +1157,9 @@ export function App() {
                 <p className="qr-preview-note">
                   {qrResult
                     ? "Your QR Code is ready to download."
-                    : "Note: This is a standard QR Code preview."}
+                    : currentUser
+                      ? "Note: This is a standard QR Code preview."
+                      : "Sign in to generate and track custom QR codes."}
                 </p>
 
                 {!isQrCurrent && (
@@ -752,7 +1173,9 @@ export function App() {
                       ? `Please wait (${retryCountdown}s)`
                       : submitting
                         ? "Generating..."
-                        : "Generate QR Code →"}
+                        : currentUser
+                          ? "Generate QR Code →"
+                          : "Sign in to Generate QR →"}
                   </button>
                 )}
 
@@ -787,134 +1210,14 @@ export function App() {
             </div>
           )}
         </section>
-
-        <section
-          className="panel panel--telemetry"
-          aria-labelledby="telemetry-heading"
-        >
-          <div className="panel-header">
-            <h2 id="telemetry-heading" className="panel-title">
-              Click Insights
-            </h2>
-          </div>
-
-          <form className="lookup-form" onSubmit={handleLookupSubmit}>
-            <input
-              aria-label="Short code or URL"
-              className={`input ${statsError ? "input--error" : ""}`}
-              aria-invalid={Boolean(statsError)}
-              type="text"
-              placeholder="Enter code or paste short URL"
-              value={lookupInput}
-              onChange={(e) => {
-                setLookupInput(e.target.value);
-                if (statsError) {
-                  setStatsError(null);
-                }
-              }}
-            />
-            <button
-              type="submit"
-              className="btn btn-secondary"
-              disabled={statsLoading}
-            >
-              {statsLoading ? "Loading..." : "Check"}
-            </button>
-          </form>
-
-          {statsError && (
-            <p className="field-error" role="alert">
-              {statsError.message}
-            </p>
-          )}
-
-          {stats && (
-            <div className="stats-box" aria-live="polite">
-              <div>
-                <div className="panel-tag">
-                  /{stats.short_code} · Total Clicks
-                </div>
-                <div className="stats-number">
-                  {stats.total_clicks.toLocaleString()}
-                </div>
-              </div>
-              <div className="stats-meta">
-                <div>Last Clicked</div>
-                <div>{formatTimestamp(stats.last_clicked_at)}</div>
-              </div>
-            </div>
-          )}
-
-          <div className="ledger-section">
-            <div className="ledger-header">
-              <span className="panel-tag">Recent Links ({ledger.length})</span>
-              {ledger.length > 0 && (
-                <button
-                  type="button"
-                  className="btn btn-ghost"
-                  onClick={() => setLedger(clearLedger())}
-                >
-                  Clear All
-                </button>
-              )}
-            </div>
-
-            {ledger.length === 0 ? (
-              <div className="empty-state">
-                No shortened links saved in this browser yet.
-              </div>
-            ) : (
-              <ul className="ledger-list">
-                {ledger.map((item) => (
-                  <li
-                    key={item.shortCode}
-                    className={`ledger-item ${
-                      stats?.short_code === item.shortCode
-                        ? "ledger-item--active"
-                        : ""
-                    }`}
-                  >
-                    <div className="ledger-info">
-                      <span className="ledger-code">/{item.shortCode}</span>
-                      <span className="ledger-long" title={item.longUrl}>
-                        {item.longUrl}
-                      </span>
-                    </div>
-                    <div className="ledger-actions">
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() =>
-                          void handleCopy(item.shortUrl, item.shortCode)
-                        }
-                      >
-                        {copiedKey === item.shortCode ? "Copied" : "Copy"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        onClick={() => void fetchStatsForCode(item.shortCode)}
-                      >
-                        Stats
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-ghost"
-                        aria-label={`Remove ${item.shortCode}`}
-                        onClick={() =>
-                          setLedger(removeLedgerEntry(item.shortCode))
-                        }
-                      >
-                        ×
-                      </button>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            )}
-          </div>
-        </section>
+        )}
       </main>
+
+      <AuthModal
+        isOpen={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={handleAuthenticated}
+      />
     </div>
   );
 }
