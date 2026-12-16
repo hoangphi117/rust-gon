@@ -4,7 +4,7 @@ pub mod rate_limit;
 
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -18,6 +18,10 @@ use rust_gon_core::analytics::{
 use rust_gon_core::domain::{
     validate_alias, validate_expires_at, AliasValidationError, ExpiryValidationError, RepoError,
     StorageError,
+};
+use rust_gon_core::qr::{
+    generate_qr_styled, QrCorners, QrError, QrFormat, QrFrame, QrPattern, QrStyle, RgbColor,
+    DEFAULT_QR_SIZE, MAX_QR_SIZE, MIN_QR_SIZE,
 };
 use rust_gon_core::rate_limiter::RateLimiter;
 use rust_gon_core::service::CachedUrlService;
@@ -137,6 +141,31 @@ impl From<AnalyticsError> for ApiError {
     }
 }
 
+impl From<QrError> for ApiError {
+    fn from(err: QrError) -> Self {
+        match err {
+            QrError::InvalidFormat(_)
+            | QrError::InvalidSize { .. }
+            | QrError::InvalidPattern(_)
+            | QrError::InvalidCorners(_)
+            | QrError::InvalidFrame(_)
+            | QrError::InvalidColor(_) => Self::BadRequest(err.to_string()),
+            QrError::EncodeFailed(msg) => Self::Internal(msg),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct QrQuery {
+    format: Option<String>,
+    size: Option<u32>,
+    download: Option<bool>,
+    color: Option<String>,
+    pattern: Option<String>,
+    corners: Option<String>,
+    frame: Option<String>,
+}
+
 pub fn build_router(state: AppState) -> Router {
     let post_urls = post(create_url).route_layer(middleware::from_fn_with_state(
         state.clone(),
@@ -148,6 +177,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/metrics", get(prometheus_metrics))
         .route("/urls", post_urls)
         .route("/urls/{code}/stats", get(get_url_stats))
+        .route("/urls/{code}/qr", get(get_url_qr))
         .route("/{code}", get(redirect_url))
         .layer(middleware::from_fn(metrics::track_http_metrics))
         .with_state(state)
@@ -252,4 +282,82 @@ async fn get_url_stats(
 
     let stats = state.analytics_repo.get_stats(&code).await?;
     Ok(Json(UrlStatsResponse::from(stats)))
+}
+
+async fn get_url_qr(
+    State(state): State<AppState>,
+    Path(code): Path<String>,
+    Query(query): Query<QrQuery>,
+) -> Result<Response, ApiError> {
+    let format = match query.format.as_deref() {
+        Some(raw) => QrFormat::parse(raw)?,
+        None => QrFormat::Svg,
+    };
+    let size = query.size.unwrap_or(DEFAULT_QR_SIZE);
+    if !(MIN_QR_SIZE..=MAX_QR_SIZE).contains(&size) {
+        return Err(QrError::InvalidSize {
+            min: MIN_QR_SIZE,
+            max: MAX_QR_SIZE,
+        }
+        .into());
+    }
+    let style = QrStyle {
+        color: match query.color.as_deref() {
+            Some(raw) => RgbColor::parse_hex(raw)?,
+            None => RgbColor::default(),
+        },
+        pattern: match query.pattern.as_deref() {
+            Some(raw) => QrPattern::parse(raw)?,
+            None => QrPattern::default(),
+        },
+        corners: match query.corners.as_deref() {
+            Some(raw) => QrCorners::parse(raw)?,
+            None => QrCorners::default(),
+        },
+        frame: match query.frame.as_deref() {
+            Some(raw) => QrFrame::parse(raw)?,
+            None => QrFrame::default(),
+        },
+    };
+
+    let record = state
+        .service
+        .resolve_redirect(&code, Utc::now())
+        .await?
+        .ok_or_else(|| ApiError::NotFound("short link not found or expired".into()))?;
+
+    let base = state.public_base_url.trim_end_matches('/');
+    let short_url = format!("{base}/{}", record.short_code);
+    let body = generate_qr_styled(&short_url, format, size, style)?;
+
+    let mut response = (
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(format.content_type()),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=3600"),
+            ),
+        ],
+        body,
+    )
+        .into_response();
+
+    if query.download.unwrap_or(false) {
+        let filename = format!(
+            "attachment; filename=\"rust-gon-{}.{}\"",
+            record.short_code,
+            format.extension()
+        );
+        if let Ok(disposition) = HeaderValue::from_str(&filename) {
+            response
+                .headers_mut()
+                .insert(header::CONTENT_DISPOSITION, disposition);
+        }
+    }
+
+    Ok(response)
 }

@@ -569,3 +569,126 @@ async fn redirect_publishes_hashed_click_event_and_stats_reflect_clickhouse_coun
     assert_eq!(updated_stats.total_clicks, 1);
     assert!(updated_stats.last_clicked_at.is_some());
 }
+
+#[tokio::test]
+async fn get_url_qr_returns_svg_and_png_with_cache_and_download_headers() {
+    let app = setup_app().await;
+    let alias = format!("qr-{}", &Uuid::new_v4().simple().to_string()[..10]);
+
+    let create_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/urls")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-real-ip", format!("ip-{}", Uuid::new_v4().simple()))
+                .body(Body::from(format!(
+                    r#"{{"long_url":"https://example.com/qr-target","alias":"{alias}"}}"#
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(create_res.status(), StatusCode::CREATED);
+
+    let svg_res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{alias}/qr"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(svg_res.status(), StatusCode::OK);
+    assert_eq!(
+        svg_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml"
+    );
+    assert_eq!(
+        svg_res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "public, max-age=3600"
+    );
+    let svg_body = String::from_utf8(
+        svg_res
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(svg_body.contains("<svg"));
+
+    let png_res = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/urls/{alias}/qr?format=png&size=320&download=true"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(png_res.status(), StatusCode::OK);
+    assert_eq!(
+        png_res.headers().get(header::CONTENT_TYPE).unwrap(),
+        "image/png"
+    );
+    assert_eq!(
+        png_res.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        &format!("attachment; filename=\"rust-gon-{alias}.png\"")
+    );
+    let png_bytes = png_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+}
+
+#[tokio::test]
+async fn get_url_qr_returns_404_for_unknown_code_and_400_for_invalid_params() {
+    let app = setup_app().await;
+    let missing = format!("no-qr-{}", Uuid::new_v4().simple());
+
+    let not_found = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{missing}/qr"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(not_found.status(), StatusCode::NOT_FOUND);
+
+    let bad_format = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{missing}/qr?format=gif"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_format.status(), StatusCode::BAD_REQUEST);
+
+    let bad_size = app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!("/urls/{missing}/qr?size=64"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_size.status(), StatusCode::BAD_REQUEST);
+}

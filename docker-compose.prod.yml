@@ -31,6 +31,16 @@ services:
           cpus: "0.5"
           memory: 256M
 
+  web:
+    build:
+      target: runtime
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 64M
+
   nginx:
     ports:
       - "${NGINX_PORT:-80}:80"

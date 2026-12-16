@@ -1,7 +1,7 @@
 ENV ?= dev
 COMPOSE = docker compose --env-file .env.$(ENV) -f docker-compose.yml -f docker-compose.$(ENV).yml
 
-.PHONY: help up down dev logs test lint fmt migrate build loadtest config observability-up observability-down
+.PHONY: help up down dev logs test lint fmt migrate build loadtest config observability-up observability-down web-dev web-test web-lint web-build
 
 help: ## Show available targets
 	@echo "Available targets (default ENV=dev):"
@@ -18,6 +18,10 @@ help: ## Show available targets
 	@echo "  make config [ENV=dev|prod]           Render resolved Docker Compose configuration"
 	@echo "  make observability-up [ENV=dev|prod] Start Prometheus and Grafana stack"
 	@echo "  make observability-down [ENV=dev|prod] Stop Prometheus and Grafana stack"
+	@echo "  make web-dev                         Run frontend Vite dev server on host (:5173) with HMR"
+	@echo "  make web-test                        Run frontend unit tests (Vitest)"
+	@echo "  make web-lint                        Run frontend TypeScript typecheck"
+	@echo "  make web-build                       Build frontend production bundle"
 
 up: ## Start the full Docker Compose stack
 	$(COMPOSE) up -d
@@ -59,3 +63,15 @@ observability-up: ## Start Prometheus and Grafana stack
 
 observability-down: ## Stop Prometheus and Grafana stack
 	$(COMPOSE) --profile observability down
+
+web-dev: ## Run frontend Vite dev server on host (:5173) with HMR
+	cd web && npm run dev:host
+
+web-test: ## Run frontend unit tests
+	cd web && npm test
+
+web-lint: ## Run frontend TypeScript typecheck
+	cd web && npm run typecheck
+
+web-build: ## Build frontend production bundle
+	cd web && npm run build
